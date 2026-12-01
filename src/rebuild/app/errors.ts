@@ -76,11 +76,12 @@ export function responseIssue(status:number, payload:unknown, context:ErrorConte
  if(reason==="no-ready-audio"||reason==="audio-source-unavailable"||reason==="unsupported-provider")return audioUnavailableIssue;
  return fallbacks[context];
 }
-export interface JsonOptions {context?:ErrorContext;acceptStatuses?:number[];timeoutMs?:number;accountId?:string}
+export interface JsonOptions {context?:ErrorContext;acceptStatuses?:number[];acceptNull?:boolean;timeoutMs?:number;accountId?:string}
 export async function readJsonResponse<T=Record<string,unknown>>(response:Response,options:JsonOptions={}):Promise<T> {
  let payload:unknown;
  try {const body=await response.text();payload=JSON.parse(body);}catch {throw new UserFacingError(responseIssue(response.ok?502:response.status,null,options.context));}
  if(!response.ok&&!options.acceptStatuses?.includes(response.status))throw new UserFacingError(responseIssue(response.status,payload,options.context),response.status);
+ if(payload===null&&options.acceptNull)return payload as T;
  if(payload===null||typeof payload!=="object"||Array.isArray(payload))throw new UserFacingError(responseIssue(502,null,options.context));
  return payload as T;
 }

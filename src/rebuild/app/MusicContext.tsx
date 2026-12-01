@@ -1163,7 +1163,10 @@ export function MusicProvider({children}:{children:ReactNode}){
  async function logout(){if(logoutJob.current)return logoutJob.current;if(!account)return;const operation=(async()=>{
   pause(false);let timeout:ReturnType<typeof setTimeout>|undefined;
   try{await Promise.race([Promise.allSettled([listeningSync.current?.flush(true),drainListen(account.id,{timeoutMs:5000,maxDurationMs:5000,maxChunks:20})]),new Promise<void>(resolve=>{timeout=setTimeout(resolve,5000);})]);}finally{if(timeout)clearTimeout(timeout);}
-  await signOut({redirect:false});const session=await requestJson<{user?:unknown}>("/api/auth/session",{}, {context:"account"});if(session.user)throw new UserFacingError(responseIssue(503,null,"account"));await forgetActiveAccount().catch(()=>{});clearResources(account.id);switchAccount(null);setAccount(null);runtime.current.account=null;location.href="/login";
+  await signOut({redirect:false});
+  const session=await requestJson<{user?:unknown}|null>("/api/auth/session",{cache:"no-store"},{context:"account",acceptNull:true});
+  if(session?.user)throw new UserFacingError(responseIssue(503,null,"account"));
+  await forgetActiveAccount().catch(()=>{});clearResources(account.id);switchAccount(null);setAccount(null);runtime.current.account=null;location.href="/login";
  })();logoutJob.current=operation;try{await operation;}finally{logoutJob.current=null;}}
  useEffect(()=>{if(!account)return;const id=account.id,epoch=accountGeneration.current;const sync=new ListeningSync(id,deviceIdentity(),state=>{if(epoch===accountGeneration.current)restoreListening(state);},()=>{if(epoch===accountGeneration.current)reportError(new UserFacingError({kind:"storage",title:"Your listening session could not be saved.",message:"Allow browser storage to keep your queue and playback position on this device.",action:"Check again"}),"save");},signal=>accountJson("/api/v2/listening-session",{signal},"page",id),()=>invalidateAccountRead("/api/v2/listening-session"));listeningSync.current=sync;void sync.start();
   let stopped=false,draining=false,refreshing=false,nextDrain:ReturnType<typeof setTimeout>|undefined;

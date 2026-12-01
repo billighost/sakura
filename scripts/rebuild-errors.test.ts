@@ -13,6 +13,12 @@ test("untrusted API error text never becomes user-facing copy",async()=>{
  await assert.rejects(()=>readJsonResponse(new Response(JSON.stringify({error:"SQL failed using secret-token on C:/Users/account"}),{status:500})),(e:unknown)=>{assert.ok(e instanceof UserFacingError);assert.doesNotMatch(e.message,/SQL|secret|Users/);return true;});
  const issue=userIssue(new SyntaxError("Unexpected end of JSON input"));assert.equal(issue.kind,"connection");assert.equal(issue.action,"Reconnect");assert.equal(issue.href,"/library/downloaded");
 });
+test("a signed-out Auth.js response can opt in to null without accepting server errors",async()=>{
+ const options={context:"account",acceptNull:true} as const;
+ assert.equal(await readJsonResponse(new Response("null"),options),null);
+ await assert.rejects(()=>readJsonResponse(new Response("null")),UserFacingError);
+ await assert.rejects(()=>readJsonResponse(new Response("null",{status:503}),options),UserFacingError);
+});
 test("account conflicts, uncertain recordings and expired recaps give different useful next steps",()=>{
  assert.equal(responseIssue(409,{},"account").kind,"validation");
  assert.equal(responseIssue(409,{status:"review",reason:"ambiguous-audio"},"playback").href,"/search");
