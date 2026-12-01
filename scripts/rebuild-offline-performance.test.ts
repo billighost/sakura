@@ -44,8 +44,8 @@ test("legacy ready files backfill only their account and leave audio intact",asy
 test("listening drain never visits unrelated account audio/chunks",async()=>{
  const f=storageFixture();for(let i=0;i<10000;i++)f.disk.set("account:b:chunk:"+i,{blob:new Blob(["x"])});f.disk.set("account:a:listen:event:0",{eventId:"event",recordingId:"song",sequence:0,msPlayed:1000,positionMs:1000,completed:false,context:"home"});await f.api.drainListen("a",{maxChunks:1});assert.deepEqual(f.visited,["account:a:listen:event:0"]);assert.ok(f.ranges.every(range=>range?.lower==="account:a:listen:"));
 });
-test("account cache erasure stays inside its range and preserves saved audio metadata",async()=>{
- const f=storageFixture();f.disk.set("account:a:resource:home",{});f.disk.set("account:a:audio:one",{});f.disk.set("account:a:audio-meta:one",{});f.disk.set("account:b:resource:home",{});await f.api.removeAccountCache("a");assert.ok(!f.disk.has("account:a:resource:home"));assert.ok(f.disk.has("account:a:audio:one"));assert.ok(f.disk.has("account:a:audio-meta:one"));assert.ok(f.disk.has("account:b:resource:home"));assert.equal(f.visited.length,3);
+test("account cache erasure stays inside its range and preserves downloads and pending listening",async()=>{
+ const f=storageFixture();f.disk.set("account:a:resource:home",{});f.disk.set("account:a:audio:one",{});f.disk.set("account:a:audio-meta:one",{});f.disk.set("account:a:listen:event:0",{});f.disk.set("account:b:resource:home",{});await f.api.removeAccountCache("a");assert.ok(!f.disk.has("account:a:resource:home"));assert.ok(f.disk.has("account:a:audio:one"));assert.ok(f.disk.has("account:a:audio-meta:one"));assert.ok(f.disk.has("account:a:listen:event:0"));assert.ok(f.disk.has("account:b:resource:home"));assert.equal(f.visited.length,4);
 });
 
 test("local partial playback reads its manifest and chunk in one coherent transaction and verifies replacement bytes",async()=>{

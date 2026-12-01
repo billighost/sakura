@@ -7,7 +7,7 @@ import {getRebuildPool,readAccountById} from "../src/rebuild/data/db";
 import {getSession,putSession} from "../src/rebuild/data/session";
 import {getSettings,patchSettings} from "../src/rebuild/data/settings";
 import {createPlaylist,listPlaylists,getPlaylist,mutatePlaylistTracks,updatePlaylist,setFavorite,getFavoriteStates} from "../src/rebuild/data/collections";
-import {recordHistory,getHistory} from "../src/rebuild/data/history";
+import {recordHistory,recordHistoryBatch,getHistory} from "../src/rebuild/data/history";
 import {getProfile} from "../src/rebuild/data/product";
 
 const accounts=[randomUUID(),randomUUID()],deviceA=randomUUID(),deviceB=randomUUID(),schema="sakura_sync_test_"+randomUUID().replaceAll("-","");
@@ -19,9 +19,10 @@ async function allCompleted<T>(operations:Promise<T>[]):Promise<T[]>{
  return outcomes.map(outcome=>(outcome as PromiseFulfilledResult<T>).value);
 }
 const pool=getRebuildPool(),rewrite=(text:unknown)=>typeof text==="string"?text.replaceAll("sakura_v2",schema):text;
+let queries=0;
 const scoped=new Proxy(pool,{get(target,key){
  if(key==="query")return (statement:unknown,...args:unknown[])=>Reflect.apply(target.query,target,[rewrite(statement),...args]);
- if(key==="connect")return async()=>{const client=await target.connect();return new Proxy(client,{get(connection,key){if(key==="query")return (statement:unknown,...args:unknown[])=>Reflect.apply(connection.query,connection,[rewrite(statement),...args]);const value=Reflect.get(connection,key);return typeof value==="function"?value.bind(connection):value;}});};
+ if(key==="connect")return async()=>{const client=await target.connect();return new Proxy(client,{get(connection,key){if(key==="query")return (statement:unknown,...args:unknown[])=>{queries++;return Reflect.apply(connection.query,connection,[rewrite(statement),...args]);};const value=Reflect.get(connection,key);return typeof value==="function"?value.bind(connection):value;}});};
  const value=Reflect.get(target,key);return typeof value==="function"?value.bind(target):value;
 }});
 (globalThis as unknown as {sakuraV2ProductPool:typeof pool}).sakuraV2ProductPool=scoped;
@@ -125,4 +126,39 @@ test("batched account projections preserve measured analytics and exact unlike t
  assert.equal((await getFavoriteStates(accounts[1]))[recordingId],undefined);
  const profile=await getProfile(accounts[0]);assert.equal(profile.profile.id,accounts[0]);assert.equal(profile.stats.audibleMs,6500);assert.equal(profile.stats.playCount,1);assert.equal(profile.stats.uniqueRecordings,1);assert.equal(profile.stats.liked,0);
  assert.equal(profile.insights.topSongs[0].id,recordingId);assert.equal(profile.insights.topSongs[0].audibleMs,6500);assert.equal(profile.insights.finishedEvents,1);
+});
+
+test("concurrent devices merge a week of plays without dropping measurements, changing timestamps, or counting retries twice",async()=>{
+ const owner=accounts[1],recordingId=(await scoped.query('SELECT id FROM sakura_v2."Recording" ORDER BY id LIMIT 1')).rows[0].id;
+ const day=86400000,start=Date.now()-7*day;
+ const makeDevice=(device:number)=>Array.from({length:140},(_,i)=>{
+  const eventId=randomUUID(),playedAt=start+Math.floor(i/20)*day+(i%20)*180000+device*1000;
+  return [0,1,2].map(sequence=>({eventId,recordingId,sequence,msPlayed:1000,positionMs:(sequence+1)*1000,context:"downloads",completed:sequence===2,finished:sequence===2,occurredAt:new Date(playedAt+sequence*1000).toISOString()}));
+ });
+ const devices=[makeDevice(0),makeDevice(1)];
+ const rejected={...devices[0][0][0],eventId:randomUUID(),recordingId:randomUUID()};
+ const beforeQueries=queries;
+ const results=await allCompleted(devices.map(async (events,index)=>{
+  const ordered=events.flatMap(event=>event.toReversed());
+  for(let offset=0;offset<ordered.length;offset+=32){
+   const batch=ordered.slice(offset,offset+32),invalid=index===0&&offset===0;
+   const {receipts}=await recordHistoryBatch(owner,invalid?[batch[0],{eventId:null},rejected,...batch.slice(1)]:batch);
+   if(invalid){assert.deepEqual(receipts[1],{status:400});assert.deepEqual(receipts[2],{eventId:rejected.eventId,sequence:0,status:404});}
+   assert.equal(receipts.filter(receipt=>"accepted" in receipt&&receipt.accepted).length,batch.length);
+  }
+  return recordHistoryBatch(owner,ordered.slice(0,17));
+ }));
+ for(const {receipts} of results)assert.ok(receipts.every(receipt=>"duplicate" in receipt&&receipt.duplicate));
+ assert.ok(queries-beforeQueries<4*840,`Expected fewer than four PostgreSQL round trips per chunk, received ${queries-beforeQueries} total`);
+ const expected=new Map(devices.flat().map(([first])=>[first.eventId,first.occurredAt])),seen=new Set<string>();
+ let cursor:string|null=null;
+ do{
+  const url=new URL("http://localhost/api/v2/history?limit=50");if(cursor)url.searchParams.set("cursor",cursor);
+  const {events,nextCursor}=await getHistory(owner,url);
+  for(const event of events){assert.equal(seen.has(event.eventId),false);seen.add(event.eventId);assert.equal(new Date(event.playedAt).toISOString(),expected.get(event.eventId));assert.equal(event.audibleMs,3000);assert.equal(event.positionMs,3000);assert.equal(event.completed,true);}
+  cursor=nextCursor;
+ }while(cursor);
+ assert.equal(seen.size,expected.size);
+ const profile=await getProfile(owner);assert.equal(profile.stats.audibleMs,840000);assert.equal(profile.stats.playCount,280);
+ assert.equal((await getProfile(accounts[0])).stats.audibleMs,6500);
 });

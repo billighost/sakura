@@ -92,3 +92,35 @@ Library filters search loaded pages; Show more stays available when a filter has
 no matches. Listening sessions retain a bounded 80-entry queue snapshot around the
 current song; the listening journal is saved separately in the database. Restored
 audio stays paused until the listener presses play. Downloads stay on their device.
+
+## Offline listening history
+
+Each device checkpoints measured listening every five seconds and at playback
+and page lifecycle boundaries. The account's IndexedDB journal is backed by a
+synchronous localStorage copy. If both browser writes temporarily fail, an open
+app retries the original measurement from memory. The app uploads on reconnect,
+open, and focus. History uploads keep their original measurement
+timestamp, event ID, and chunk sequence. The journal retains pending entries
+until the database acknowledges them or confirms an explicit privacy or history
+deletion. Browser site data must remain available until delivery succeeds.
+
+`POST /api/v2/history` accepts the existing single chunk or an object with a
+`chunks` array of up to 50. A batch returns one receipt per input position.
+Both request formats use the same account-scoped ledger, so replayed requests
+and concurrent uploads merge without inflating play counts or audible time.
+The client reduces its batch size on a slow or unavailable gateway. The database
+checks each chunk and updates the ledger and summaries together in one transaction,
+with fewer than four round trips per chunk in the concurrent backlog test.
+
+Surviving legacy entries with a recording and original timestamp can still
+upload when the old client omitted the play ID. Sakura recovers their exact
+recorded time and position. A legacy measurement whose original play boundaries
+are unknown appears as its own history entry.
+
+`npm run test:sync:db` covers concurrent week-long backlogs against PostgreSQL.
+The browser history scenario runs with `node scripts/rebuild-loading-offline-browser.mjs --history`.
+Point `SAKURA_TEST_URL` at a local production build and set
+`SAKURA_HISTORY_TEST_DATABASE_URL` to that build's isolated local PostgreSQL
+database with the auth, recording, and product schemas installed. Use the same
+test `AUTH_SECRET` for the server and browser script.
+The browser report is written to `.local/listening-history-browser/report.json`.
