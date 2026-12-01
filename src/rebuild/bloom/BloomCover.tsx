@@ -1,16 +1,18 @@
 "use client";
-import {memo} from "react";
+import {memo,useEffect} from "react";
 import type {BloomDesign,BloomListeningProfile} from "./uiTypes";
 import {BloomCoverMarks} from "./BloomCoverMarks";
 import {bloomWorld} from "./worlds/registry";
 import {bloomCoverImage} from "./coverAssets";
 import type {BloomExperience} from "./experience";
 import {stableCos,stableSin} from "./worlds/stableTrig";
+import {warmResourceArtwork} from "../player/offlineArtwork";
 import s from "./cinema.module.css";
 
 /** A persistent bitmap of the authored world; scroll never mounts a cinematic scene. */
 export const BloomCover=memo(function BloomCover({design,theme,listening,experience,sizes="(max-width:750px) calc(100vw - 48px), 50vw"}:{design:BloomDesign;theme:"light"|"dark";listening?:BloomListeningProfile;experience?:BloomExperience;sizes?:string}){
  const world=bloomWorld(design),image=bloomCoverImage(design,theme);
+ useEffect(()=>{const other=image.src.replace(theme==="light"?"-light-":"-dark-",theme==="light"?"-dark-":"-light-");warmResourceArtwork({coverUrls:[image.src.replace("-480.webp","-960.webp"),other.replace("-480.webp","-960.webp")]});},[image.src,theme]);
  return <div className={s.cardArt} data-bloom-cover={world.id} data-theme={theme} data-experience={experience?.seed} data-composition={experience?.composition} style={{background:world.colours[0]}}>
   {/* These pre-rendered WebPs are already bounded and supplied in two sizes. */}
   {/* eslint-disable-next-line @next/next/no-img-element */}

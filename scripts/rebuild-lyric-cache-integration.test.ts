@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { prefetchLyrics, prefetchPreferredReadings, prefetchReadings, lyricCacheMemoryStats } from "../src/rebuild/player/useLyrics";
+import { prefetchLyrics, prefetchPreferredReadings, prefetchReadings, lyricCacheMemoryStats, lyricInputKey } from "../src/rebuild/player/useLyrics";
 import { readingEngine, READING_LANGUAGES } from "../src/rebuild/lyrics/language";
 import { READING_SONG_EXCERPTS } from "./fixtures/reading-song-excerpts";
 import type { MusicTrack } from "../src/rebuild/app/types";
@@ -106,4 +106,59 @@ test("departing one reading owner preserves another; a departed last owner canno
     const data = await prefetchLyrics(song, new AbortController().signal);
     assert.equal(data?.lines[0].romanized, undefined);
   } finally { globalThis.fetch = original; }
+});
+
+test("all fifteen transliteration languages persist and reopen offline after decoded memory is evicted",async()=>{
+ const previousStorage=Object.getOwnPropertyDescriptor(globalThis,"indexedDB"),previousNavigator=Object.getOwnPropertyDescriptor(globalThis,"navigator"),previousFetch=globalThis.fetch;
+ const stored=new Map<string,unknown>(),songs=READING_LANGUAGES.map(language=>({...track("durable-transliteration-"+language),language}));
+ let reads=0,lyrics=0,readings=0;const navigator={onLine:true};
+ const db={close(){},transaction(_store:string,mode:string){
+  const tx={objectStore(){return {
+   get(key:string){reads++;const request:{result?:unknown;onsuccess?:()=>void}={};queueMicrotask(()=>{request.result=structuredClone(stored.get(key));request.onsuccess?.();if(mode==="readwrite")queueMicrotask(()=>tx.oncomplete?.());});return request;},
+   getAllKeys(){const request:{result:string[];onsuccess?:()=>void}={result:[...stored.keys()]};queueMicrotask(()=>request.onsuccess?.());return request;},
+   put(value:{key:string}){stored.set(value.key,structuredClone(value));}
+  };},abort(){tx.onabort?.();},oncomplete:undefined as undefined|(()=>void),onerror:undefined as undefined|(()=>void),onabort:undefined as undefined|(()=>void)};return tx;
+ }};
+ Object.defineProperty(globalThis,"indexedDB",{configurable:true,value:{open(){const request:{result:typeof db;onsuccess?:()=>void}={result:db};queueMicrotask(()=>request.onsuccess?.());return request;}}});
+ Object.defineProperty(globalThis,"navigator",{configurable:true,value:navigator});
+ globalThis.fetch=async(address,options)=>{
+  assert.equal(navigator.onLine,true,"offline reopening must never attempt a lyric or transliteration request");
+  if(String(address).startsWith("/api/v2/lyrics?")){
+   lyrics++;const language=new URL(String(address),"https://sakura.test").searchParams.get("language");
+   const text=READING_SONG_EXCERPTS.find(song=>song.language===language)!.text;
+   return Response.json({...source,lines:[{text,start:2,end:7,words:[{text,start:2,end:3}]}]});
+  }
+  readings++;const body=JSON.parse(String(options?.body)),engine=readingEngine(body.language);
+  return Response.json({engine,lines:body.lines.map((line:object)=>({...line,romanized:body.language+" saved transliteration",readingEngine:engine,readingReviewNeeded:false}))});
+ };
+ try{
+  const signal=new AbortController().signal;
+  for(const song of songs){
+   const data=await prefetchPreferredReadings(song,{lyricReading:true},signal,"transliteration-account");
+   assert.equal(data?.lines[0].romanized,song.language+" saved transliteration");await turn();
+   const saved=stored.get(lyricInputKey(song)) as {data:{lines:{romanized?:string}[]}};
+   assert.equal(saved.data.lines[0].romanized,song.language+" saved transliteration","the generated guide must be on durable storage");
+  }
+  assert.equal(lyrics,READING_LANGUAGES.length);assert.equal(readings,READING_LANGUAGES.length);
+  navigator.onLine=false;
+  // Evict all decoded language guides without deleting their persistent rows.
+  for(let index=0;index<140;index++){
+   const filler={...track("transliteration-eviction-"+index),language:"en"},key=lyricInputKey(filler);
+   stored.set(key,{key,savedAt:Date.now(),data:{...source,readingLanguage:null,readingLanguageSource:"detected",lines:[{text:"Saved filler",start:1}]}});
+   await prefetchLyrics(filler,signal);
+  }
+  const before=reads;
+  for(const song of songs){
+   const data=await prefetchPreferredReadings(song,{lyricReading:true},signal,"transliteration-account");
+   assert.equal(data?.readingLanguage,song.language);assert.equal(data?.lines[0].romanized,song.language+" saved transliteration");
+   assert.equal(data?.lines[0].readingEngine,readingEngine(song.language));assert.equal(data?.lines[0].start,2);assert.equal(data?.lines[0].words?.[0].end,3);
+   await prefetchReadings(song,song.language,signal,"transliteration-account");
+  }
+  assert.ok(reads>=before+READING_LANGUAGES.length,"the language guides were restored from disk after eviction");
+  assert.equal(lyrics,READING_LANGUAGES.length);assert.equal(readings,READING_LANGUAGES.length,"each unchanged guide is prepared only once");
+ }finally{
+  await turn();(db as typeof db&{onversionchange?:()=>void}).onversionchange?.();globalThis.fetch=previousFetch;
+  if(previousStorage)Object.defineProperty(globalThis,"indexedDB",previousStorage);else Reflect.deleteProperty(globalThis,"indexedDB");
+  if(previousNavigator)Object.defineProperty(globalThis,"navigator",previousNavigator);else Reflect.deleteProperty(globalThis,"navigator");
+ }
 });

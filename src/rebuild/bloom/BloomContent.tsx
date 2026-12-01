@@ -11,13 +11,15 @@ import s from "./cinema.module.css";
 import {responsiveArtworkSources,sameOriginArtworkUrl} from "../player/imageUrl";
 import {BloomArtworkContext} from "./ArtworkContext";
 import {bloomRecordingArtwork} from "./artwork";
+import {useArtworkFailure} from "../player/useArtworkFailure";
 
 export function BloomArtwork({url,title,className,original=false}:{url:unknown;title:string;className?:string;original?:boolean}){
- const [failedUrl,setFailedUrl]=useState<string|null>(null),raw=typeof url==="string"?url:null,prepared=useContext(BloomArtworkContext),display=raw?prepared[raw]:undefined;
+ const raw=typeof url==="string"?url:null,prepared=useContext(BloomArtworkContext),display=raw?prepared[raw]:undefined;
  // Exported posters scale their composition to 1080px. Keep the original
  // pixels there while scrolling chapter artwork chooses a native thumbnail.
  const sources=original?{src:sameOriginArtworkUrl(raw),srcSet:undefined}:display?{src:display,srcSet:undefined}:responsiveArtworkSources(raw,true),src=sources.src;
- return src&&failedUrl!==src?<img className={className} src={src} srcSet={sources.srcSet} sizes={sources.srcSet?"auto, (max-width: 750px) 70vw, 340px":undefined} loading={original?"eager":"lazy"} width="400" height="400" decoding="async" alt={`${title} artwork`} onError={()=>setFailedUrl(src)}/>:<div className={`${s.artFallback} ${className||""}`} role="img" aria-label={`Artwork unavailable for ${title}`}><svg viewBox="0 0 160 160" aria-hidden="true"><circle cx="80" cy="80" r="57"/><circle cx="80" cy="80" r="35"/><path d="M80 22Q29 46 80 80Q131 46 80 22ZM22 80Q46 131 80 80Q46 29 22 80ZM80 138Q131 114 80 80Q29 114 80 138ZM138 80Q114 29 80 80Q114 131 138 80Z"/><circle cx="80" cy="80" r="8"/></svg></div>;
+ const [failed,fail]=useArtworkFailure(src);
+ return src&&!failed?<img className={className} src={src} srcSet={sources.srcSet} sizes={sources.srcSet?"auto, (max-width: 750px) 70vw, 340px":undefined} loading={original?"eager":"lazy"} width="400" height="400" decoding="async" alt={`${title} artwork`} onError={fail}/>:<div className={`${s.artFallback} ${className||""}`} role="img" aria-label={`Artwork unavailable for ${title}`}><svg viewBox="0 0 160 160" aria-hidden="true"><circle cx="80" cy="80" r="57"/><circle cx="80" cy="80" r="35"/><path d="M80 22Q29 46 80 80Q131 46 80 22ZM22 80Q46 131 80 80Q46 29 22 80ZM80 138Q131 114 80 80Q29 114 80 138ZM138 80Q114 29 80 80Q114 131 138 80Z"/><circle cx="80" cy="80" r="8"/></svg></div>;
 }
 
 function Recording({entry,onPlay,measured=true}:{entry:BloomRankedRecording;onPlay?:(recording:Record<string,unknown>)=>void;measured?:boolean}){

@@ -8,6 +8,7 @@ import ts from "typescript";
 import * as react from "react";
 import * as jsx from "react/jsx-runtime";
 import {renderToStaticMarkup} from "react-dom/server";
+import {useArtworkFailure} from "../src/rebuild/player/useArtworkFailure";
 
 test("shuffle and repeat remain valid local and account-synced preferences",()=>{
  assert.deepEqual(settingsFields({shuffle:true,repeat:"one"}),{shuffle:true,repeat:"one"});
@@ -33,6 +34,7 @@ test("memoized collection rows render liked pressed state against the canonical 
   if(name==="./MusicContext")return {useMusic:()=>state};
   if(name==="./musicView")return {useMusicView:()=>({...state,aliasesRevision:0}),useMusicActions:()=>state,useDownloadEntry:()=>undefined};
   if(name==="../player/imageUrl")return {responsiveArtworkSources:()=>({src:null,srcSet:undefined})};
+  if(name==="../player/useArtworkFailure")return {useArtworkFailure};
   if(name==="next/link")return {__esModule:true,default:({children,...props}:react.ComponentProps<"a">)=>react.createElement("a",props,children)};
   if(name==="./SongGesture")return {SongGesture:({children,id}: {children:react.ReactNode;id:string})=>react.createElement("div",{"data-song-id":id},children)};
   if(name.endsWith(".css"))return {__esModule:true,default:new Proxy({},{get:(_target,key)=>String(key)})};

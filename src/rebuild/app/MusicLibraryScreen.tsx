@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { pushMusicUrl } from "./offlineNavigation";
 import { useMusicActions, useMusicView } from "./musicView";
 import { loadResource, resourceSnapshot, invalidateResources } from "./resources";
 import { readFavoriteDraft } from "./favorites";
@@ -67,7 +68,7 @@ export function Library({likedOnly=false}:{likedOnly?:boolean}){
   e?.preventDefault();const trimmed=name.trim();if(!trimmed)return;const controller=actions.begin("create");if(!controller)return;setBusy(true);
   if(creation.current?.name!==trimmed)creation.current={name:trimmed,id:localId()};
   try{const result=await requestJson("/api/v2/playlists",{method:"POST",signal:controller.signal,headers:{"Content-Type":"application/json"},body:JSON.stringify({name:trimmed,requestId:creation.current.id})},{context:"save",accountId:p.account?.id});
-   if(!actions.current("create",controller))return;creation.current=null;setCreating(false);setName("");if(p.account)invalidateResources(p.account.id,"/api/v2/library?kind=all");p.notify("Playlist created.");router.push("/playlist/"+result.id);
+   if(!actions.current("create",controller))return;creation.current=null;setCreating(false);setName("");if(p.account)invalidateResources(p.account.id,"/api/v2/library?kind=all");p.notify("Playlist created.");pushMusicUrl(router,"/playlist/"+result.id);
   }catch(error){if(actions.current("create",controller))p.reportError(error,"save",()=>void create());}finally{if(actions.finish("create",controller))setBusy(false);}
  }
  return <div className={room.libraryRoom} aria-busy={searching}><CollectionHero eyebrow={likedOnly?"YOUR LIKED SONGS":"The things you keep"} title={likedOnly?"Your favorite songs.":"Your little music world."} description={likedOnly?"The songs you've liked, collected in one place.":"Your liked songs and playlists, together in one place."} covers={allTracks.slice(0,3)} label={likedOnly?p.liked.size+" liked songs":"your music, collected."}><Button icon="play" disabled={!tracks.length} onClick={()=>p.play(tracks[0],tracks)}>Play {likedOnly?"liked songs":"your collection"}</Button><SmartQueueButton scope={likedOnly?"liked":"collection"} tracks={likedOnly?undefined:allTracks} label={likedOnly?"Find my saved soundtrack":"Smart play this collection"}/>{!likedOnly&&<Button secondary icon="plus" disabled={busy} onClick={()=>setCreating(!creating)}>New playlist</Button>}</CollectionHero>

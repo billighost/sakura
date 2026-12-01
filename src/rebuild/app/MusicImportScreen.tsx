@@ -1,6 +1,7 @@
 "use client";
 import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { pushMusicUrl } from "./offlineNavigation";
 import { useMusic } from "./MusicContext";
 import { invalidateResources } from "./resources";
 import { Button, SearchField, PageTitle, SectionTitle } from "./Elements";
@@ -28,7 +29,7 @@ export function Import(){
   const submitted=url.trim();if(!ready||!submitted)return;const controller=actions.begin("import");if(!controller)return;setBusy(true);setError(null);
   if(importRequest.current?.url!==submitted)importRequest.current={url:submitted,id:localId()};
   try{const data=await requestJson("/api/v2/import",{method:"POST",signal:controller.signal,headers:{"Content-Type":"application/json"},body:JSON.stringify({url:submitted,confirm:true,requestId:importRequest.current.id})},{context:"save",accountId:p.account?.id,timeoutMs:300000});
-   if(!actions.current("import",controller)||currentUrl.current!==submitted)return;p.notify("Playlist imported.");if(p.account)invalidateResources(p.account.id);router.push("/playlist/"+data.playlistId);
+   if(!actions.current("import",controller)||currentUrl.current!==submitted)return;p.notify("Playlist imported.");if(p.account)invalidateResources(p.account.id);pushMusicUrl(router,"/playlist/"+data.playlistId);
   }catch(e){if(actions.current("import",controller))setError(userMessage(e,"save"));}finally{if(actions.finish("import",controller))setBusy(false);}
  }
  return <><PageTitle eyebrow="YOUR PLAYLISTS, TOGETHER" title="Bring your playlists." description="Import a playlist and keep its songs in your library."/><div className={s.importCard}><Blossom/><h2>Your music belongs with you.</h2><p>Paste a public playlist link. Review its recordings before adding it to your library.</p><label>Playlist link<SearchField icon="link" value={url} onChange={change} label="Playlist link" placeholder="A Spotify or Deezer playlist link"/></label><Button icon="arrow" onClick={()=>void preview()} disabled={busy||!url.trim()}>{busy?"Finding your collection...":"Preview playlist"}</Button>{busy&&<Button secondary onClick={()=>actions.cancel("import")}>Cancel</Button>}{error&&<RecoveryNotice error={error} context="save" retry={()=>void(ready?confirm():preview())}/>}</div>{ready&&<><SectionTitle title={String(ready.name||"Your collection")} note="Exact catalog recordings. Audio availability is checked separately."/><TrackCollection tracks={list(ready.tracks||ready.recordings)} room="import" label="Playlist preview" firstSortLabel="Playlist order"/><Button icon="check" onClick={()=>void confirm()} disabled={busy}>Import this playlist</Button></>}</>;

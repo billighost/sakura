@@ -74,7 +74,7 @@ test("music URL parsing includes saved collections and preserves encoded artist 
 test("an interrupted first navigation completes locally even when Wi-Fi reports online",()=>{
  const location={href:"https://sakura.example/home",pathname:"/home",origin:"https://sakura.example"};
  const history={pushState(_state:unknown,_title:string,href:string){const url=new URL(href,location.href);location.href=url.href;location.pathname=url.pathname;},replaceState(_state:unknown,_title:string,href:string){this.pushState(_state,_title,href);}};
- const exports={},context=vm.createContext({exports,module:{exports},require:()=>({clientStaticAssets:()=>({assets:[],assetsComplete:false})}),location,navigator:{onLine:true},window:{location,history,dispatchEvent(){}},URL,Event,Date});
+ const exports={},context=vm.createContext({exports,module:{exports},require:()=>({clientStaticAssets:()=>({assets:[],assetsComplete:false})}),location,navigator:{onLine:true},window:{location,history,dispatchEvent(){}},URL,URLSearchParams,Event,Date});
  const js=ts.transpileModule(readFileSync(new URL("../src/rebuild/app/offlineNavigation.ts",import.meta.url),"utf8"),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;vm.runInContext(js,context);
  const api=vm.runInContext("module.exports",context),requests:string[]=[],router={push(href:string){requests.push(href);}};
  api.pushMusicUrl(router,"/artist/42");assert.equal(location.pathname,"/home");api.enterOfflineShell();assert.equal(api.localRouteSnapshot(),"/artist/42");
@@ -96,6 +96,52 @@ test("parallel artwork consumers share one fetch and reuse it after a worker res
  const f=fixture(),request=new Request(f.origin+"/api/v2/image?url=https%3A%2F%2Fimages.example%2Fcover.png");
  const responses=await Promise.all(Array.from({length:20},()=>f.api.cacheFirst(request,f.api.ARTWORK)));assert.equal(f.requests.length,1);for(const response of responses)assert.equal(await response.text(),"image bytes");
  vm.runInContext("resourceFlights.clear()",f.context);f.offline=true;assert.equal(await (await f.api.cacheFirst(request,f.api.ARTWORK)).text(),"image bytes");assert.equal(f.requests.length,1);
+});
+
+const catalogArtwork=(f:ReturnType<typeof fixture>,width:number,hash="5718f7c81c27e0b2417e2a4c45224f8a")=>new Request(f.origin+"/api/v2/image?url="+encodeURIComponent(`https://cdn-images.dzcdn.net/images/cover/${hash}/${width}x${width}-000000-80-0-0.jpg`));
+
+test("a saved sleeve serves other responsive sizes without another transfer or duplicate cache bytes",async()=>{
+ const f=fixture();await f.api.cacheFirst(catalogArtwork(f,640),f.api.ARTWORK,undefined,true);const requests=f.requests.length;
+ const response=await f.api.cacheFirst(catalogArtwork(f,192),f.api.ARTWORK);assert.equal(await response.text(),"image bytes");assert.equal(f.requests.length,requests);assert.equal(f.stores.get(f.api.ARTWORK)?.size,1);
+});
+
+test("offline responsive images reuse available pixels after a worker restart and never borrow another album",async()=>{
+ const f=fixture();await f.api.cacheFirst(catalogArtwork(f,192),f.api.ARTWORK,undefined,true);const requests=f.requests.length;
+ vm.runInContext("artworkVariants.clear();artworkVariantsLoaded=undefined;self.navigator={onLine:false}",f.context);f.offline=true;
+ const response=await f.api.cacheFirst(catalogArtwork(f,1000),f.api.ARTWORK);assert.equal(await response.text(),"image bytes");assert.equal(f.requests.length,requests);
+ await assert.rejects(f.api.cacheFirst(catalogArtwork(f,640,"a".repeat(32)),f.api.ARTWORK),/Failed to fetch/);
+});
+
+test("available smaller artwork recovers failed larger transfers but permits a later full-resolution retry",async()=>{
+ const f=fixture();await f.api.cacheFirst(catalogArtwork(f,192),f.api.ARTWORK,undefined,true);f.failures.add(catalogArtwork(f,1000).url);
+ assert.equal(await (await f.api.cacheFirst(catalogArtwork(f,1000),f.api.ARTWORK)).text(),"image bytes");f.failures.clear();
+ await f.api.cacheFirst(catalogArtwork(f,1000),f.api.ARTWORK,undefined,true);assert.equal(f.stores.get(f.api.ARTWORK)?.size,2);
+});
+
+test("cached artwork paints immediately while a larger image upgrade stalls in the background",async()=>{
+ const f=fixture();await f.api.cacheFirst(catalogArtwork(f,192),f.api.ARTWORK,undefined,true);const request=catalogArtwork(f,1000),work:Promise<unknown>[]=[];f.hanging.add(request.url);f.fastTimeouts=true;
+ const response=await f.api.cacheFirst(request,f.api.ARTWORK,{waitUntil(value:Promise<unknown>){work.push(value);}});assert.equal(await response.text(),"image bytes");assert.equal(work.length,1);
+ await Promise.all(work);assert.equal(f.stores.get(f.api.ARTWORK)?.size,1);
+});
+
+test("saved artwork does not expire with age while byte and entry budgets remain enforceable",async()=>{
+ const f=fixture(),request=catalogArtwork(f,640);await f.api.cacheFirst(request,f.api.ARTWORK,undefined,true);
+ for(const record of f.api.cacheRecords.values())if(record.name===f.api.ARTWORK)record.accessedAt=Date.now()-365*86400000;
+ await f.api.pruneCacheStorage();assert.ok(f.stores.get(f.api.ARTWORK)?.has(request.url));f.offline=true;
+ assert.equal(await (await f.api.cacheFirst(request,f.api.ARTWORK)).text(),"image bytes");assert.equal(f.requests.length,1);
+});
+
+test("local illustrated covers reuse offline sizes without crossing their authored revision",async()=>{
+ const f=fixture(),saved=new Request(f.origin+"/bloom/covers/sakura-light-480.webp?v=one");f.responses.set(saved.url,new Response("illustrated cover",{headers:{"Content-Type":"image/webp"}}));await f.api.cacheFirst(saved,f.api.ARTWORK,undefined,true);
+ vm.runInContext("self.navigator={onLine:false}",f.context);f.offline=true;const count=f.requests.length;
+ assert.equal(await (await f.api.cacheFirst(new Request(saved.url.replace("480.webp","960.webp")),f.api.ARTWORK)).text(),"illustrated cover");assert.equal(f.requests.length,count);
+ await assert.rejects(f.api.cacheFirst(new Request(saved.url.replace("v=one","v=two")),f.api.ARTWORK),/Failed to fetch/);
+});
+
+test("background artwork warming saves lazy card images and rejects non-artwork paths",async()=>{
+ const f=fixture(),work:Promise<unknown>[]=[],request=catalogArtwork(f,640);
+ f.handlers.get("message")!({source:{id:"tab"},origin:f.origin,data:{type:"sakura-cache-artwork",paths:[new URL(request.url).pathname+new URL(request.url).search,"/api/v2/profile","https://attacker.invalid/image"]},waitUntil(value:Promise<unknown>){work.push(value);}});
+ await Promise.all(work);assert.ok(f.stores.get(f.api.ARTWORK)?.has(request.url));assert.deepEqual(f.requests,[request.url]);
 });
 test("account APIs and router-state-dependent RSC responses never enter shared caches",()=>{
  const f=fixture();for(const request of [new Request(f.origin+"/api/v2/profile"),new Request(f.origin+"/artist/42?_rsc=state",{headers:{RSC:"1"}})]){let handled=false;f.handlers.get("fetch")!({request,respondWith(){handled=true;}});assert.equal(handled,false);}assert.equal(f.stores.size,0);

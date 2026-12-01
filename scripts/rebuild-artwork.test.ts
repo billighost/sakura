@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { responsiveArtworkSources, sameOriginArtworkUrl } from "../src/rebuild/player/imageUrl";
+import { resourceArtworkPaths } from "../src/rebuild/player/offlineArtwork";
 
 const cover = "https://cdn-images.dzcdn.net/images/cover/5718f7c81c27e0b2417e2a4c45224f8a/1000x1000-000000-80-0-0.jpg";
 
@@ -27,4 +28,16 @@ test("unrecognized providers, signed URLs and local image capabilities retain th
     assert.deepEqual(responsiveArtworkSources(raw), {src:raw, srcSet:undefined}, raw);
   }
   assert.deepEqual(responsiveArtworkSources(null), {src:null, srcSet:undefined});
+});
+
+test("saved catalog data warms artist portraits, album covers and unseen rows with one reusable sleeve", () => {
+  const portrait = cover.replace("/cover/", "/artist/");
+  const result = resourceArtworkPaths({recordings: [{coverUrl: cover, artistImageUrl: portrait}], albums: [{coverUrl: cover}], artists: [{imageUrl: portrait}], coverUrls: [cover], artworkUrl: "/bloom/covers/sakura-light-480.webp"});
+  assert.deepEqual(result, [sameOriginArtworkUrl(cover.replace("1000x1000", "640x640")), sameOriginArtworkUrl(portrait.replace("1000x1000", "640x640")), "/bloom/covers/sakura-light-480.webp"]);
+});
+
+test("artwork warmup ignores private fields, invalid hosts and cycles while preserving signed providers", () => {
+  const data: Record<string, unknown> = {avatar: "https://private.invalid/user", coverUrl: "https://attacker.invalid/cover.jpg", artistImageUrl: "https://user:password@i.scdn.co/image/one", imageUrl: "https://i.scdn.co/image/one?signature=exact", coverUrls: ["/api/v2/profile", "blob:https://sakura.example/private"]}; data.self = data;
+  assert.deepEqual(resourceArtworkPaths(data), [sameOriginArtworkUrl("https://i.scdn.co/image/one?signature=exact")]);
+  assert.equal(resourceArtworkPaths(Array.from({length: 300}, (_, index) => ({coverUrl: `https://i.scdn.co/image/${index}`}))).length, 300);
 });

@@ -8,8 +8,8 @@ export async function GET(request: NextRequest) {
   if (!raw || raw.length > 3000) return NextResponse.json({ error: "An artwork URL is required" }, { status: 400 });
   try {
     const { bytes, type, etag } = await deliverArtwork(raw, request.signal);
-    const cacheControl = "public, max-age=604800, stale-while-revalidate=2592000, stale-if-error=2592000";
-    const cacheHeaders = { ETag: etag, "Cache-Control": cacheControl, "CDN-Cache-Control": "public, s-maxage=604800, stale-while-revalidate=2592000" };
+    const cacheControl = "public, max-age=31536000, immutable, stale-if-error=31536000";
+    const cacheHeaders = { ETag: etag, "Cache-Control": cacheControl, "CDN-Cache-Control": "public, s-maxage=31536000, immutable" };
     if (request.headers.get("If-None-Match") === etag) return new NextResponse(null, { status: 304, headers: cacheHeaders });
     return new NextResponse(bytes, { headers: { ...cacheHeaders, "Content-Type": type, "Content-Length": String(bytes.length), "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "same-origin" } });
   } catch (error) {

@@ -5,6 +5,7 @@ import { userMessage } from "../app/errors";
 import { lyricReadingEnabled, lyricReadingPatch } from "../app/readingPreferences";
 import { READING_LABELS, readingEngine, type ReadingLanguage } from "../lyrics/language";
 import { lyricInputKey, type useLyrics } from "./useLyrics";
+import {browserOffline} from "../app/resourcePolicy";
 
 /** The account preference outlives a lyric view; fetching never changes that choice. */
 export function useJapaneseReading(lyrics: ReturnType<typeof useLyrics>) {
@@ -26,12 +27,15 @@ export function useJapaneseReading(lyrics: ReturnType<typeof useLyrics>) {
     let attempt = 0;
     const prepare = async () => {
       if (cancelled) return;
-      setState({ key, busy: true, error: null });
+      setState({ key, busy: !browserOffline(), error: null });
       try {
         await getReadings(language!, controller.signal, music.account?.id);
         if (!cancelled) setState({ key, busy: false, error: null });
       } catch (error) {
         if (cancelled) return;
+        // The original lyrics stay readable offline. A guide that still needs
+        // preparation can quietly resume from the online event below.
+        if(browserOffline()){setState({key,busy:false,error:null});return;}
         setState({ key, busy: false, error: userMessage(error, "lyrics") });
         // A brief outage should not require re-enabling a saved preference.
         if (attempt++ < 2) timer = setTimeout(() => void prepare(), attempt * 5000);

@@ -67,7 +67,7 @@ test("an invalidation refresh belongs to mounted subscribers and aborts when its
  const hooks={...react,useRef:()=>({current:null}),useCallback:(callback:unknown)=>callback,useEffect:()=>{},useSyncExternalStore:(subscribe:(listener:()=>void)=>()=>void,snapshot:()=>unknown)=>{unsubscribe=subscribe(()=>{});return snapshot();}};
  const markers=new Map<string,string>(),exports={},context=vm.createContext({module:{exports},exports,Date,AbortController,DOMException,
   window:{addEventListener:()=>{},dispatchEvent:()=>true},localStorage:{getItem:(key:string)=>markers.get(key)||null,setItem:(key:string,value:string)=>markers.set(key,value)},
-  require(name:string){if(name==="react")return hooks;if(name==="./errors")return errors;if(name==="./resourcePolicy")return policy;if(name==="./productDto")return productDto;if(name==="./offline")return {localRead:async()=>undefined,localWrite:async()=>{},localDelete:async()=>{}};throw new Error("Unexpected subscriber fixture dependency: "+name);},
+  require(name:string){if(name==="react")return hooks;if(name==="./errors")return errors;if(name==="./resourcePolicy")return policy;if(name==="./productDto")return productDto;if(name==="../player/offlineArtwork")return {warmResourceArtwork:()=>{}};if(name==="./offline")return {localRead:async()=>undefined,localWrite:async()=>{},localDelete:async()=>{}};throw new Error("Unexpected subscriber fixture dependency: "+name);},
  });
  vm.runInContext(ts.transpileModule(readFileSync(new URL("../src/rebuild/app/resources.ts",import.meta.url),"utf8"),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,context);
  const api=context.module.exports as {loadResource:typeof loadResource;resourceSnapshot:typeof resourceSnapshot;invalidateResources:typeof invalidateResources;clearResources:typeof clearResources;useResource:typeof useResource},account="resource-subscriber-refresh",path="/api/v2/library";
@@ -118,6 +118,16 @@ test("an uncached room shows loading from its first paint, before effects fetch"
  assert.equal(renderToStaticMarkup(createElement(Room,{account:"first-paint",path:null})),"<span>idle</span>");
 });
 
+test("cached rooms keep usable data quietly when a background refresh cannot connect",async t=>{
+ const account="quiet-cached-room",path="/api/v2/library";let failing=false,calls=0;
+ t.after(()=>clearResources(account));
+ t.mock.method(globalThis,"fetch",async()=>{calls++;if(failing)throw new TypeError("Failed to fetch");return Response.json({recordings:["saved song"]});});
+ await loadResource(account,path);failing=true;
+ await loadResource(account,path,true);
+ assert.equal(calls,2);assert.deepEqual(resourceSnapshot(account,path).data,{recordings:["saved song"]});assert.equal(resourceSnapshot(account,path).error,null);assert.equal(resourceSnapshot(account,path).loading,false);
+ await loadResource(account,"/api/v2/playlists/never-saved");assert.equal(resourceSnapshot(account,"/api/v2/playlists/never-saved").error?.issue.kind,"offline");
+});
+
 test("invalidation discards a response already in flight and reads the new server state",async t=>{
  const account="resource-race",path="/api/v2/race";let calls=0,release!:(response:Response)=>void,started!:()=>void;
  const firstStarted=new Promise<void>(resolve=>started=resolve);
@@ -148,7 +158,7 @@ test("unavailable and session responses stay authoritative when deleting their s
  let deletionGate:Promise<void>=Promise.resolve(),deletionStarted=()=>{};
  const exports={},context=vm.createContext({module:{exports},exports,Date,AbortController,DOMException,
   localStorage:{getItem:(key:string)=>markers.get(key)||null,setItem:(key:string,value:string)=>markers.set(key,value)},
-  require(name:string){if(name==="react")return react;if(name==="./errors")return errors;if(name==="./resourcePolicy")return policy;if(name==="./productDto")return productDto;if(name==="./offline")return {
+  require(name:string){if(name==="react")return react;if(name==="./errors")return errors;if(name==="./resourcePolicy")return policy;if(name==="./productDto")return productDto;if(name==="../player/offlineArtwork")return {warmResourceArtwork:()=>{}};if(name==="./offline")return {
    localRead:async(account:string,name:string)=>disk.get(account+":"+name),
    localWrite:async(account:string,name:string,value:unknown)=>{disk.set(account+":"+name,value);},
    localDelete:async()=>{deletionStarted();await deletionGate;throw new DOMException("Deletion denied","SecurityError");},

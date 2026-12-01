@@ -2,6 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { MusicTrack } from "../src/rebuild/app/types";
 import { prefetchLyrics, invalidateLyricsAfterPublication,lyricInputKey } from "../src/rebuild/player/useLyrics";
+import {readingEngine,READING_VERSION} from "../src/rebuild/lyrics/language";
+import {readFileSync} from "node:fs";
+import {createRequire} from "node:module";
+import vm from "node:vm";
+import ts from "typescript";
+import type {useLyrics} from "../src/rebuild/player/useLyrics";
 
 const track = (title: string) => ({ id: title, title, artists: ["Artist"], artistCredits: [{ name: "Guest" }], durationMs: 180_000, albumTitle: "Album", versionLabel: "Original recording", language: "ja" }) as MusicTrack;
 const payload = (text = "Fixture words") => ({ schemaVersion: "verified-lyrics-v3", provider: "fixture", providerTrackId: 1, timing: "synced", lines: [{ text, start: 1 }] });
@@ -203,4 +209,64 @@ test("publication invalidates a cache write while its atomic disk comparison is 
     (db as typeof db&{onversionchange?:()=>void}).onversionchange?.();globalThis.fetch=previousFetch;
     if(previousStorage)Object.defineProperty(globalThis,"indexedDB",previousStorage);else Reflect.deleteProperty(globalThis,"indexedDB");
   }
+});
+
+test("offline saved lyrics finish reading before their reading-version migration is persisted",async()=>{
+ const previousStorage=Object.getOwnPropertyDescriptor(globalThis,"indexedDB"),previousNavigator=Object.getOwnPropertyDescriptor(globalThis,"navigator"),previousFetch=globalThis.fetch;
+ const song=track("offline-reading-migration"),key=lyricInputKey(song),text="君の声";
+ const saved={key,savedAt:Date.now(),data:{...payload(text),readingLanguage:"ja",readingLanguageSource:"detected",readingLanguageVersion:"older-reading-version",hasJapanese:true,lines:[{text,start:1,romanized:"kimi no koe",readingEngine:readingEngine("ja")} ]}};
+ const writes:{oncomplete?:()=>void;onabort?:()=>void}[]=[];let calls=0;
+ const db={close(){},transaction(_store:string,mode:string){
+  const tx={objectStore(){return {get(){const request:{result:unknown;onsuccess?:()=>void}={result:saved};queueMicrotask(()=>request.onsuccess?.());return request;},put(){}};},abort(){tx.onabort?.();},oncomplete:undefined as undefined|(()=>void),onerror:undefined as undefined|(()=>void),onabort:undefined as undefined|(()=>void)};
+  if(mode==="readwrite")writes.push(tx);return tx;
+ }};
+ Object.defineProperty(globalThis,"indexedDB",{configurable:true,value:{open(){const request:{result:typeof db;onsuccess?:()=>void}={result:db};queueMicrotask(()=>request.onsuccess?.());return request;}}});
+ Object.defineProperty(globalThis,"navigator",{configurable:true,value:{onLine:false}});
+ globalThis.fetch=async()=>{calls++;throw new TypeError("Failed to fetch");};
+ try{
+  let ready:Awaited<ReturnType<typeof prefetchLyrics>>;
+  const work=prefetchLyrics(song,new AbortController().signal).then(value=>{ready=value;return value;});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(writes.length,1);
+  assert.equal(ready?.lines[0].romanized,"kimi no koe","the stored guide is readable while migration storage remains pending");
+  assert.equal(ready?.readingLanguageVersion,READING_VERSION);assert.equal(calls,0);
+  writes[0].oncomplete?.();await work;
+ }finally{
+  writes.forEach(tx=>tx.onabort?.());(db as typeof db&{onversionchange?:()=>void}).onversionchange?.();globalThis.fetch=previousFetch;
+  if(previousStorage)Object.defineProperty(globalThis,"indexedDB",previousStorage);else Reflect.deleteProperty(globalThis,"indexedDB");
+  if(previousNavigator)Object.defineProperty(globalThis,"navigator",previousNavigator);else Reflect.deleteProperty(globalThis,"navigator");
+ }
+});
+
+test("upgrading stale plain lyrics to synced timing immediately retains the saved pronunciation",async()=>{
+ const previousStorage=Object.getOwnPropertyDescriptor(globalThis,"indexedDB"),previousFetch=globalThis.fetch;
+ const song=track("plain-to-synced-saved-reading"),key=lyricInputKey(song),text="君の声",saved={key,savedAt:Date.now(),checkedAt:Date.now()-8*86400000,data:{...payload(text),timing:"plain",readingLanguage:"ja",readingLanguageSource:"detected",readingLanguageVersion:READING_VERSION,hasJapanese:true,lines:[{text,start:0,end:10,romanized:"kimi no koe",readingEngine:readingEngine("ja")} ]}};
+ let calls=0;
+ const db={close(){},transaction(_store:string,mode:string){
+  const tx={objectStore(){return {get(){const request:{result:unknown;onsuccess?:()=>void}={result:saved};queueMicrotask(()=>{request.onsuccess?.();if(mode==="readwrite")queueMicrotask(()=>tx.oncomplete?.());});return request;},put(){}};},abort(){tx.onabort?.();},oncomplete:undefined as undefined|(()=>void),onerror:undefined as undefined|(()=>void),onabort:undefined as undefined|(()=>void)};return tx;
+ }};
+ Object.defineProperty(globalThis,"indexedDB",{configurable:true,value:{open(){const request:{result:typeof db;onsuccess?:()=>void}={result:db};queueMicrotask(()=>request.onsuccess?.());return request;}}});
+ globalThis.fetch=async()=>{calls++;return Response.json({...payload(text),lines:[{text,start:3,end:9}]});};
+ try{
+  const result=await prefetchLyrics(song,new AbortController().signal);
+  assert.equal(result?.timing,"synced");assert.equal(result?.lines[0].start,3);assert.equal(result?.lines[0].end,9);
+  assert.equal(result?.lines[0].romanized,"kimi no koe","a timing-only update must publish with its verified saved reading already attached");assert.equal(calls,1);
+  await new Promise(resolve=>setImmediate(resolve));
+ }finally{
+  (db as typeof db&{onversionchange?:()=>void}).onversionchange?.();globalThis.fetch=previousFetch;
+  if(previousStorage)Object.defineProperty(globalThis,"indexedDB",previousStorage);else Reflect.deleteProperty(globalThis,"indexedDB");
+ }
+});
+
+test("a prefetched lyric view renders its cached words on the first render before effects",async()=>{
+ const filename=new URL("../src/rebuild/player/useLyrics.ts",import.meta.url),require=createRequire(filename),exports:{prefetchLyrics?:typeof prefetchLyrics;useLyrics?:typeof useLyrics}={};
+ const code=ts.transpileModule(readFileSync(filename,"utf8"),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+ let calls=0,effects=0;
+ const react={useCallback:(callback:unknown)=>callback,useMemo:(callback:()=>unknown)=>callback(),useState:(initial:unknown)=>[initial,()=>{}],useEffect:()=>{effects++;}};
+ const context=vm.createContext({exports,require:(name:string)=>name==="react"?react:require(name),URLSearchParams,AbortSignal,AbortController,DOMException,setTimeout,clearTimeout,fetch:async()=>{calls++;return Response.json(payload("First-frame saved words"));}});
+ vm.runInContext(code,context);
+ const song=track("first-render-lyrics");await exports.prefetchLyrics!(song,new AbortController().signal);
+ const view=exports.useLyrics!(song);
+ assert.equal(view.data?.lines[0].text,"First-frame saved words");assert.equal(view.loading,false);assert.equal(view.error,null);assert.equal(calls,1);
+ assert.equal(effects,2,"neither queued lyric effect had to execute to show the saved words");
 });

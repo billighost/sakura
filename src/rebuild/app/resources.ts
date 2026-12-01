@@ -4,6 +4,7 @@ import { localDelete, localRead, localWrite } from "./offline";
 import { requestJson, userIssue, UserFacingError } from "./errors";
 import {browserOffline,canonicalResourcePath,durableCatalogResource,resourceIsFresh} from "./resourcePolicy";
 import { normalizeProductDto } from "./productDto";
+import { warmResourceArtwork } from "../player/offlineArtwork";
 export interface ResourceState<T>{data:T|undefined;loading:boolean;error:UserFacingError|null;updatedAt:number}
 export interface ResourceLoadOptions {force?:boolean;signal?:AbortSignal;kind?:"visible"|"prefetch"}
 const EMPTY:ResourceState<never>={data:undefined,loading:false,error:null,updatedAt:0};
@@ -49,7 +50,7 @@ export async function loadResource(accountId:string,path:string,options:boolean|
      if(!current())continue;
      if(saved&&Number.isFinite(saved.updatedAt)&&saved.updatedAt>0&&saved.updatedAt>Math.max(listeningErasedAt(accountId,path),revokedAt(accountId,path))){
       const data=normalizeProductDto(saved.data);
-      update(item,{data,updatedAt:saved.updatedAt,loading:false});
+      update(item,{data,updatedAt:saved.updatedAt,loading:false});warmResourceArtwork(data);
       if(data!==saved.data)await cacheTask(item,async()=>{if(current())await localWrite(accountId,"resource:"+path,{data,updatedAt:saved.updatedAt});}).catch(()=>{});
       if(current()&&!item.reload&&(saved.updatedAt>Math.max(invalidatedAt(accountId,path),invalidatedAt(accountId,originalPath))&&resourceIsFresh(path,saved.updatedAt)||browserOffline()))break;
      }
@@ -59,7 +60,7 @@ export async function loadResource(accountId:string,path:string,options:boolean|
      throw new UserFacingError({kind:"offline",title:"This page has not been saved on this device yet.",message:"Visit this page while connected to keep it available for your offline hours.",action:"Try again"});
     }
     const data=normalizeProductDto(await requestJson(path,{signal:controller.signal},{accountId}));if(!current())continue;
-    const updatedAt=Math.max(Date.now(),invalidatedAt(accountId,path)+1,revokedAt(accountId,path)+1);update(item,{data,updatedAt,loading:false,error:null});
+    const updatedAt=Math.max(Date.now(),invalidatedAt(accountId,path)+1,revokedAt(accountId,path)+1);update(item,{data,updatedAt,loading:false,error:null});warmResourceArtwork(data);
     // Subscribers already see the response. Explicit preparation callers still
     // await persistence so an immediate reload can consume the prepared data.
     await cacheTask(item,async()=>{if(current())await localWrite(accountId,"resource:"+path,{data,updatedAt});}).catch(()=>{});
@@ -72,7 +73,7 @@ export async function loadResource(accountId:string,path:string,options:boolean|
      rememberRevocation(accountId,path,item.snapshot.updatedAt);
      update(item,{loading:false,error:issue,data:undefined,updatedAt:0});
      await cacheTask(item,()=>localDelete(accountId,"resource:"+path)).catch(()=>{});
-    }else if(current())update(item,{loading:false,error:issue});
+    }else if(current())update(item,{loading:false,error:item.snapshot.data!==undefined&&["connection","offline","busy"].includes(issue.issue.kind)?null:issue});
    }}finally{allowSaved=false;if(item.controller===controller)item.controller=null;}
   }while(!flight.cancel.signal.aborted&&item.reload&&item.flight===flight&&entries.get(key)===item);
   }finally{if(item.flight===flight){item.flight=null;item.controller=null;}}

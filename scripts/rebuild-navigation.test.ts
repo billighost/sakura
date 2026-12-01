@@ -1,10 +1,52 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import vm from "node:vm";
+import ts from "typescript";
 import { createOpeningSession } from "../src/rebuild/app/openingSession";
 import {fragmentId,scrollToFragment,waitForFragment,type FragmentScrollEnvironment} from "../src/rebuild/app/fragmentScroll";
 
 const read=(path:string)=>readFileSync(path,"utf8");
+function navigationFixture(){
+ const location={href:"https://sakura.example/home",pathname:"/home",search:"",origin:"https://sakura.example"},requests:string[]=[],events=new Map<string,()=>void>();
+ const history={pushState(_state:unknown,_title:string,href:string){const target=new URL(href,location.href);location.href=target.href;location.pathname=target.pathname;location.search=target.search;},replaceState(_state:unknown,_title:string,href:string){this.pushState(_state,_title,href);}};
+ const exports={},context=vm.createContext({exports,module:{exports},require:()=>({clientStaticAssets:()=>({assets:[],assetsComplete:false})}),location,navigator:{onLine:true},window:{location,history,dispatchEvent(){},addEventListener(name:string,callback:()=>void){events.set(name,callback);},removeEventListener(name:string){events.delete(name);}},document:{addEventListener(){},removeEventListener(){}},URL,URLSearchParams,Event,Date});
+ vm.runInContext(ts.transpileModule(read("src/rebuild/app/offlineNavigation.ts"),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,context);
+ const api=vm.runInContext("module.exports",context) as typeof import("../src/rebuild/app/offlineNavigation");
+ return {api,location,requests,history,pop(){events.get("popstate")?.();},router:{push(href:string){requests.push(href);},replace(href:string){requests.push(href);}}};
+}
+
+test("back and forward navigation show feedback before the new route commits, while fragments preserve the page",()=>{
+ const f=navigationFixture();f.api.finishMusicNavigation("/home");const stop=f.api.installOfflineNavigation(()=>false);
+ f.history.pushState(null,"","/home#your-feed");f.pop();assert.equal(f.api.musicNavigationSnapshot(),null);
+ f.history.pushState(null,"","/artist/42");f.pop();assert.equal(f.api.musicNavigationSnapshot()?.href,"/artist/42");
+ f.api.finishMusicNavigation("/artist/42");assert.equal(f.api.musicNavigationSnapshot(),null);f.history.pushState(null,"","/home");f.pop();assert.equal(f.api.musicNavigationSnapshot()?.label,"Home");stop();
+});
+
+test("button navigation publishes opening feedback before its server navigation starts",()=>{
+ const f=navigationFixture();let updates=0,observedAtRequest=false;const stop=f.api.subscribeMusicNavigation(()=>updates++);
+ f.api.pushMusicUrl({push(href){observedAtRequest=f.api.musicNavigationSnapshot()?.href==="/artist/42";f.requests.push(href);}},"/artist/42");
+ assert.equal(observedAtRequest,true);assert.equal(f.location.pathname,"/home");assert.equal(updates,1);
+ assert.equal(f.api.musicNavigationSnapshot()?.label,"artist");f.api.finishMusicNavigation("/home");assert.ok(f.api.musicNavigationSnapshot());
+ f.api.finishMusicNavigation("/artist/42");assert.equal(f.api.musicNavigationSnapshot(),null);assert.equal(updates,2);stop();
+});
+
+test("a newer navigation supersedes its opening state and an older commit cannot dismiss it",()=>{
+ const f=navigationFixture();f.api.beginMusicNavigation("/artist/42","Garden Ensemble");const first=f.api.musicNavigationSnapshot();f.api.beginMusicNavigation("/artist/42");assert.equal(f.api.musicNavigationSnapshot(),first);
+ f.api.replaceMusicUrl(f.router,"/search?q=saved%20garden&kind=tracks");f.api.finishMusicNavigation("/artist/42");assert.equal(f.api.musicNavigationSnapshot()?.label,"Search");
+ f.api.finishMusicNavigation("/search?kind=tracks&q=saved+garden");assert.equal(f.api.musicNavigationSnapshot(),null);
+});
+
+test("selecting the visible page cancels pending feedback and its offline handoff",()=>{
+ const f=navigationFixture();f.api.pushMusicUrl(f.router,"/artist/42");assert.ok(f.api.musicNavigationSnapshot());
+ f.api.pushMusicUrl(f.router,"/home#your-feed");assert.equal(f.api.musicNavigationSnapshot(),null);
+ f.api.enterOfflineShell();assert.equal(f.api.localRouteSnapshot(),"/home");assert.equal(f.location.href,"https://sakura.example/home#your-feed");
+});
+
+test("external destinations, downloads and same-page fragments do not create page opening feedback",()=>{
+ const f=navigationFixture();for(const href of ["https://another.example/artist/42","/home#your-feed","/home","/api/v2/image?url=cover","/login"]){f.api.beginMusicNavigation(href);assert.equal(f.api.musicNavigationSnapshot(),null,href);}
+ f.api.beginMusicNavigation("/library/downloaded");assert.equal(f.api.musicNavigationSnapshot()?.label,"Downloads");f.api.cancelMusicNavigation();assert.equal(f.api.musicNavigationSnapshot(),null);
+});
 function fragmentFixture(){
  const location={pathname:"/settings",hash:"#your-feed"},frames=new Set<()=>void>();let observe=()=>{},expiry=()=>{},watching=false;const nodes:HTMLElement[]=[];
  const container={id:"music-main",scrollTop:80,clientTop:2,getClientRects:()=>[{}],getBoundingClientRect:()=>({top:100}),querySelectorAll:()=>nodes} as unknown as HTMLElement;

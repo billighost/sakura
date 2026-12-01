@@ -3,7 +3,7 @@ import { approvedArtworkUrl } from "./imagePolicy";
 
 const TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"]);
 export const ARTWORK_MAX_BYTES = 8 * 1024 * 1024;
-export const ARTWORK_CACHE_SECONDS = 604800;
+export const ARTWORK_CACHE_SECONDS = 31536000;
 export class ArtworkDeliveryError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
 }

@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore, type ReactNode } from "react";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import dynamic from "next/dynamic";
 import { useOffline } from "next/offline";
 import { PrefetchKind } from "next/dist/client/components/router-reducer/router-reducer-types";
@@ -10,9 +10,9 @@ import { allowSpeculativePrefetch, createRouteShellPrefetch, PrefetchQueue, rout
 import { feedTasteKey, feedViewKey } from "./feedIdentity";
 import { prefetchPersonalizedFeed } from "./PersonalizedFeed";
 import { prefetchHeroRecommendation } from "./useHeroRecommendation";
-import { MusicScreens } from "./MusicScreens";
+import { MusicScreens, preloadMusicScreen } from "./MusicScreens";
 import {finishClientJourney} from "./clientPerformance";
-import {enterOfflineShell,installOfflineNavigation,localRouteSnapshot,musicRoute,rememberMusicRoute,subscribeLocalRoute} from "./offlineNavigation";
+import {cancelMusicNavigation,enterOfflineShell,finishMusicNavigation,installOfflineNavigation,localRouteSnapshot,musicNavigationSnapshot,musicRoute,rememberMusicRoute,subscribeLocalRoute,subscribeMusicNavigation} from "./offlineNavigation";
 import { Blossom } from "./Brand";
 import s from "./ink.module.css";
 // Rendering and offline warmup must share this exact import site. Turbopack can
@@ -22,11 +22,14 @@ const BloomPage=dynamic(loadBloomPage,{loading:MusicRouteLoading});
 
 /** Keep navigation available while account restoration is still in progress. */
 export function OfflineNavigationController(){
- const pathname=usePathname(),router=useRouter();
+ const pathname=usePathname(),router=useRouter(),query=useSearchParams();
+ const progress=useSyncExternalStore(subscribeMusicNavigation,musicNavigationSnapshot,()=>null);
  const music=useMusic(),frameworkOffline=useOffline();
  const current=useRef(music),prefetch=useRef<PrefetchQueue|null>(null);
  useLayoutEffect(()=>{current.current=music;},[music]);
  const accountId=music.account?.id,tasteKey=feedTasteKey(music.settings);
+ useLayoutEffect(()=>{finishMusicNavigation(pathname+(query.size?"?"+query.toString():""));},[pathname,query]);
+ useEffect(()=>()=>cancelMusicNavigation(),[]);
  useEffect(()=>installOfflineNavigation(()=>music.offline||frameworkOffline),[music.offline,frameworkOffline]);
  useEffect(()=>{if(music.offline||frameworkOffline||!navigator.onLine)enterOfflineShell();},[music.offline,frameworkOffline]);
  useEffect(()=>{
@@ -39,6 +42,8 @@ export function OfflineNavigationController(){
   const warmShell=createRouteShellPrefetch(queue,(href,options)=>router.prefetch(href,{...options,kind:PrefetchKind.AUTO}),location.origin);
   const warm=(href:string,priority=0)=>{
    warmShell(href,priority+2);
+   const target=new URL(href,location.origin);
+   if(target.origin===location.origin&&musicRoute(target.pathname))queue.enqueue("screen:"+target.pathname,signal=>{signal.throwIfAborted();return target.pathname.startsWith("/bloom")?loadBloomPage():preloadMusicScreen(target.pathname);},priority+1);
    const targets=routePrefetchTargets(href,location.origin);
    for(const path of targets.paths)queue.enqueue(accountId+":"+path,signal=>loadResource(accountId,path,{signal,kind:"prefetch"}),priority);
    if(targets.surface){
@@ -82,7 +87,7 @@ export function OfflineNavigationController(){
   warm();window.addEventListener("online",warm);worker?.addEventListener("controllerchange",warm);
   return()=>{stopped=true;window.removeEventListener("online",warm);worker?.removeEventListener("controllerchange",warm);};
  },[pathname,music.offline,frameworkOffline]);
- return null;
+ return progress?<div className={s.routeProgress} data-navigation-progress={progress.href} role="status" aria-live="polite"><div className={s.loadingBlossom}><Blossom/></div><span>Opening {progress.label}…</span><i aria-hidden="true"/></div>:null;
 }
 
 export function RouteTransition({children}:{children:ReactNode}){

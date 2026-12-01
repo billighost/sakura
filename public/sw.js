@@ -3,10 +3,13 @@ const ASSETS="sakura-ink-assets-v1";
 const ARTWORK="sakura-ink-artwork-v1";
 const CACHE_METADATA="sakura-ink-cache-metadata-v1";
 const cacheRecords=new Map();
+const artworkVariants=new Map();
+let artworkVariantsLoaded;
+let artworkWarmWork=Promise.resolve();
 const validatedDocuments=new Set();
 const pendingDocumentAssets=new Map();
 let cacheRecordsLoaded,cacheRecordWork=Promise.resolve(),cachePruning,pruneAgain=false;
-const cacheBudgets={assets:{entries:1024,bytes:96*1024*1024,age:90*86400000},artwork:{entries:256,bytes:48*1024*1024,age:30*86400000},documents:{entries:64,bytes:16*1024*1024,age:30*86400000}};
+const cacheBudgets={assets:{entries:1024,bytes:96*1024*1024,age:90*86400000},artwork:{entries:4096,bytes:256*1024*1024,age:Infinity},documents:{entries:64,bytes:16*1024*1024,age:30*86400000}};
 const resourceFlights=new Map();
 const resourceDurability=new Map();
 const documentFlights=new Map();
@@ -52,6 +55,10 @@ self.addEventListener("message",event=>{
  if(!clientId||event.origin&&event.origin!==self.location.origin)return;
  if(data?.type==="sakura-cache-route"&&typeof data.path==="string"&&data.path.length<2048&&documentPath(data.path)){event.waitUntil((async()=>{const assets=Array.isArray(data.assets)?data.assets.filter(path=>typeof path==="string"&&path.startsWith("/_next/static/")&&path.length<2048).slice(0,512):[];await rememberCacheRecord("client:"+clientId,{kind:"client",clientId,path:data.path,assets,complete:data.assetsComplete===true&&assets.length<512,updatedAt:Date.now()});await cacheDocument(data.path).catch(()=>{});await pruneCacheStorage();})());return;}
  if(data?.type==="sakura-warm-shell"){event.waitUntil(cacheDocument(OFFLINE,true).catch(()=>{}));return;}
+ if(data?.type==="sakura-cache-artwork"&&Array.isArray(data.paths)){
+  const paths=[...new Set(data.paths.filter(path=>typeof path==="string"&&path.length<4096&&/^\/(?:api\/v2\/image\?|bloom\/covers\/|og\/)/.test(path)))].slice(0,256);
+  artworkWarmWork=artworkWarmWork.catch(()=>{}).then(async()=>{let index=0;await Promise.all(Array.from({length:Math.min(4,paths.length)},async()=>{while(index<paths.length){const path=paths[index++];try{await cacheFirst(new Request(new URL(path,self.location.origin)),ARTWORK,undefined,true);}catch{}}}));const clients=await self.clients.matchAll?.({type:"window"})||[];for(const client of clients)client.postMessage?.({type:"sakura-artwork-ready"});});event.waitUntil(artworkWarmWork);return;
+ }
  if(data?.type==="sakura-assets-ready"){
   const port=event.ports[0];
   const work=(async()=>{try{while(resourceDurability.size)await Promise.allSettled([...resourceDurability.values()]);await cacheRecordWork.catch(()=>{});port?.postMessage({status:"ready"});}catch{port?.postMessage({status:"unavailable"});}finally{port?.close();}})();
@@ -178,6 +185,22 @@ function publicPath(path){return /^\/(?:about|privacy|terms)\/?$/.test(path);}
 function documentPath(path){return musicPath(path)||publicPath(path);}
 async function openCache(name){try{return await caches.open(name);}catch{return undefined;}}
 async function matchCache(cache,request,options){try{return await cache?.match(request,options);}catch{return undefined;}}
+/** Native sizes of one content-addressed cover share pixels, never another album. */
+function artworkVariant(request){
+ try{const address=new URL(request.url);if(address.origin!==self.location.origin)return;const local=/^(\/bloom\/covers\/[^/]+)-(480|960)\.webp$/.exec(address.pathname);if(local)return {key:address.origin+local[1]+".webp"+address.search,width:Number(local[2]),href:address.href};const raw=address.pathname==="/api/v2/image"?address.searchParams.get("url"):null;if(!raw)return;
+  const url=new URL(raw),size=/^(\/images\/(?:cover|artist|playlist)\/[a-f\d]{32}\/)(\d+)x\2(-\d+-\d+-\d+-\d+\.jpg)$/.exec(url.pathname);
+  if(url.protocol!=="https:"||url.username||url.password||url.port||url.search||url.hash||!/(^|\.)dzcdn\.net$/.test(url.hostname)||!size)return;
+  return {key:url.origin+size[1]+size[3],width:Number(size[2]),href:address.href};
+ }catch{return;}
+}
+function rememberArtworkVariant(request){const variant=artworkVariant(request);if(!variant)return;let group=artworkVariants.get(variant.key);if(!group){group=new Map();artworkVariants.set(variant.key,group);}group.set(variant.href,variant.width);}
+function forgetArtworkVariant(request){const variant=artworkVariant(request);if(!variant)return;const group=artworkVariants.get(variant.key);group?.delete(variant.href);if(!group?.size)artworkVariants.delete(variant.key);}
+async function alternateArtwork(cache,request,allowSmaller=false){
+ const wanted=artworkVariant(request);if(!wanted||!cache?.keys)return;
+ if(!artworkVariantsLoaded)artworkVariantsLoaded=(async()=>{for(const saved of await cache.keys())rememberArtworkVariant(saved);})().catch(()=>{});await artworkVariantsLoaded;
+ const candidates=[...artworkVariants.get(wanted.key)||[]].filter(([,width])=>allowSmaller||width>=wanted.width).sort((a,b)=>allowSmaller?b[1]-a[1]:a[1]-b[1]);
+ for(const [href]of candidates){const savedRequest=new Request(href),response=await matchCache(cache,savedRequest);if(response&&cacheableResource(savedRequest,response,ARTWORK)){void touchCachedResource(savedRequest,ARTWORK).catch(()=>{});return response;}forgetArtworkVariant(savedRequest);}
+}
 function cacheRecordRequest(key){return new Request(new URL("/__sakura_cache__/"+encodeURIComponent(key),self.location.origin));}
 async function loadCacheRecords(){if(!cacheRecordsLoaded)cacheRecordsLoaded=(async()=>{const cache=await openCache(CACHE_METADATA);if(!cache?.keys)return;const keys=await cache.keys();for(let start=0;start<keys.length;start+=16){await Promise.allSettled(keys.slice(start,start+16).map(async request=>{const response=await matchCache(cache,request);if(!response)return;const value=await response.json();if(value&&["resource","document","client"].includes(value.kind)){const key=decodeURIComponent(new URL(request.url).pathname.slice("/__sakura_cache__/".length));cacheRecords.set(key,value);}}));}})().catch(()=>{});await cacheRecordsLoaded;}
 async function rememberCacheRecord(key,value){await loadCacheRecords();cacheRecords.set(key,value);const work=cacheRecordWork.catch(()=>{}).then(async()=>{if(cacheRecords.get(key)!==value)return;const cache=await openCache(CACHE_METADATA);try{await cache?.put(cacheRecordRequest(key),new Response(JSON.stringify(value),{headers:{"Content-Type":"application/json"}}));}catch{}});cacheRecordWork=work;await work;}
@@ -198,7 +221,7 @@ async function pruneCacheStorage(pressure=false){
   for(const [name,budget]of [[ARTWORK,cacheBudgets.artwork],[ASSETS,cacheBudgets.assets]]){const cache=await openCache(name);if(!cache?.keys)continue;const keys=await cache.keys(),records=[];
    for(const request of keys){const url=new URL(request.url);if(name===ASSETS)url.search="";const key="resource:"+name+":"+url.href;let record=cacheRecords.get(key);if(!record){const response=await matchCache(cache,request),length=Number(response?.headers.get("Content-Length"));record={kind:"resource",name,url:url.href,bytes:Number.isFinite(length)&&length>0?length:256*1024,accessedAt:now};await rememberCacheRecord(key,record);}records.push({key,record,request,path:url.pathname});}
    let bytes=records.reduce((sum,value)=>sum+value.record.bytes,0),count=records.length;const entryTarget=pressure?Math.min(budget.entries,Math.floor(count/2)):budget.entries,byteTarget=pressure?Math.min(budget.bytes,bytes/2):budget.bytes;records.sort((a,b)=>a.record.accessedAt-b.record.accessedAt);
-   for(const value of records){if(name===ASSETS&&(unknownClient||protectedAssets.has(value.path)))continue;if(count<=entryTarget&&bytes<=byteTarget&&value.record.accessedAt>now-budget.age)continue;try{if(await cache.delete(value.request)){bytes-=value.record.bytes;count--;await deleteCacheRecord(value.key);}}catch{}}
+   for(const value of records){if(name===ASSETS&&(unknownClient||protectedAssets.has(value.path)))continue;if(count<=entryTarget&&bytes<=byteTarget&&value.record.accessedAt>now-budget.age)continue;try{if(await cache.delete(value.request)){if(name===ARTWORK)forgetArtworkVariant(value.request);bytes-=value.record.bytes;count--;await deleteCacheRecord(value.key);}}catch{}}
   }
   // Historical shell names are expendable only when no old tab can depend on
   // them and the current neutral shell has every required dependency saved.
@@ -210,7 +233,12 @@ async function putCachedResource(cache,request,response,name){
  const body=reader?new ReadableStream({async pull(controller){try{const value=await reader.read();if(value.done){controller.close();return;}bytes+=value.value.byteLength;if(bytes>maximum)throw new Error("Resource exceeds the device cache limit.");controller.enqueue(value.value);}catch(error){controller.error(error);}},cancel(reason){return reader.cancel(reason);}}):null;
  const url=new URL(request.url);if(name===ASSETS)url.search="";
  try{await cache.put(new Request(url.href),new Response(body,{status:response.status,headers:response.headers}));}finally{if(reader){void reader.cancel().catch(()=>{});reader.releaseLock();}}
- await rememberCacheRecord("resource:"+name+":"+url.href,{kind:"resource",name,url:url.href,bytes,accessedAt:Date.now()});await pruneCacheStorage();
+ if(name===ARTWORK)rememberArtworkVariant(request);
+ await rememberCacheRecord("resource:"+name+":"+url.href,{kind:"resource",name,url:url.href,bytes,accessedAt:Date.now()});
+ // A library warmup can save thousands of sleeves. Avoid enumerating every
+ // cached request after each image while its independent budget is satisfied.
+ if(name===ARTWORK){let count=0,total=0;for(const record of cacheRecords.values())if(record.kind==="resource"&&record.name===ARTWORK){count++;total+=record.bytes;}if(count<=cacheBudgets.artwork.entries&&total<=cacheBudgets.artwork.bytes)return;}
+ await pruneCacheStorage();
 }
 async function touchCachedResource(request,name){await loadCacheRecords();const url=new URL(request.url);if(name===ASSETS)url.search="";const key="resource:"+name+":"+url.href,record=cacheRecords.get(key);if(record&&record.accessedAt<Date.now()-60000)await rememberCacheRecord(key,{...record,accessedAt:Date.now()});}
 async function timedFetch(input,options={}){
@@ -238,6 +266,7 @@ function cacheableResource(request,response,name){
 async function cacheFirst(request,name,lifetime,durable=false){
  // Browser storage can be unavailable or full while the network still works.
  const cache=await openCache(name),saved=await matchCache(cache,request,{ignoreSearch:name===ASSETS});if(saved&&cacheableResource(request,saved,name)){const work=touchCachedResource(request,name).catch(()=>{});lifetime?.waitUntil?.(work);return saved;}
+ if(name===ARTWORK){const alternate=await alternateArtwork(cache,request);if(alternate)return alternate;const fallback=await alternateArtwork(cache,request,true);if(fallback){if(self.navigator?.onLine===false)return fallback;if(!durable&&lifetime?.waitUntil){lifetime.waitUntil(cacheFirst(request,name,undefined,true).then(response=>{void response.body?.cancel().catch(()=>{});}).catch(()=>{}));return fallback;}}}
  const identity=new URL(request.url);if(name===ASSETS)identity.search="";
  const key=name+":"+identity.href;let flight=resourceFlights.get(key);
  if(!flight){
@@ -245,13 +274,14 @@ async function cacheFirst(request,name,lifetime,durable=false){
   flight=(async()=>{
    const controller=new AbortController(),timer=setTimeout(()=>controller.abort(new Error("The resource ended before it could be saved.")),15000);
    let response;
-   try{response=await fetch(new Request(request,{signal:null}),{signal:controller.signal});}catch(error){clearTimeout(timer);throw error;}
+   try{response=await fetch(new Request(request,{signal:null}),{signal:controller.signal});}catch(error){clearTimeout(timer);if(name===ARTWORK){const fallback=await alternateArtwork(cache,request,true);if(fallback)return fallback;}throw error;}
+   if(name===ARTWORK&&!cacheableResource(request,response,name)){const fallback=await alternateArtwork(cache,request,true);if(fallback){clearTimeout(timer);void response.body?.cancel().catch(()=>{});return fallback;}}
    const work=(async()=>{try{if(cacheableResource(request,response,name)){const copy=response.clone();try{if(cache)await putCachedResource(cache,request,copy,name);else{const reader=copy.body?.getReader();if(reader)try{while(!(await reader.read()).done){/* Drain without a full-body allocation. */}}finally{reader.releaseLock();}}}catch(error){void copy.body?.cancel().catch(()=>{});if(cache&&error?.name==="QuotaExceededError"){await pruneCacheStorage(true).catch(()=>{});try{await putCachedResource(cache,request,response.clone(),name);}catch{}}}}}finally{clearTimeout(timer);}})();
    resourceDurability.set(key,work);
    void work.finally(()=>{if(resourceFlights.get(key)===flight){resourceFlights.delete(key);resourceDurability.delete(key);}setTimeout(()=>{void response.body?.cancel().catch(()=>{});},0);}).catch(()=>{});
    return response;
   })();
-  resourceFlights.set(key,flight);void flight.catch(()=>{if(resourceFlights.get(key)===flight){resourceFlights.delete(key);resourceDurability.delete(key);}});
+  resourceFlights.set(key,flight);void flight.then(()=>{if(!resourceDurability.has(key)&&resourceFlights.get(key)===flight)resourceFlights.delete(key);},()=>{if(resourceFlights.get(key)===flight){resourceFlights.delete(key);resourceDurability.delete(key);}});
  }
  const response=(await flight).clone(),work=resourceDurability.get(key);
  if(lifetime?.waitUntil)lifetime.waitUntil(work||Promise.resolve());

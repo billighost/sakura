@@ -6,6 +6,7 @@ import { requestJson, userIssue, userMessage, UserFacingError, responseIssue, ty
 import type {ResolveRecordingResult} from "../server/contracts";
 import {readPreferenceDraft,writePreferenceDraft,settingsFields,fullSettings,cachedPreferences,unacknowledgedPreferences,rebasePreferences,preferenceRevision,preferenceFieldRevisions,createPreferenceIntents,mergePreferenceIntents,acknowledgePreferenceIntents,type PreferenceIntent,type PreferenceDraft} from "./preferences";
 import {readFavoriteDraft,writeFavoriteDraft,favoriteOverlay,acknowledgeFavorite,acknowledgeFavoriteDraft,mergeFavoriteIntents,createFavoriteIntent,mergeFavoriteRevisions,type FavoriteIntent} from "./favorites";
+import {readFavoriteDeliveries,writeFavoriteDelivery,clearFavoriteDelivery} from "./favoriteDelivery";
 import {validPreferenceReceipt} from "./preferenceReceipt";
 import {DurableDownloadManager} from "./downloadEngine";
 import {SharedFlight} from "./sharedFlight";
@@ -24,6 +25,7 @@ import {readyPlaybackFor} from "./playbackSource";
 import {boundedSeekPosition} from "./seekPosition";
 import {PlaybackProgressStore} from "./playbackProgress";
 import {prefetchLyrics,prefetchPreferredReadings} from "../player/useLyrics";
+import {warmResourceArtwork} from "../player/offlineArtwork";
 import {waitForRecording} from "./recordingJob";
 import { clearResources, invalidateResources } from "./resources";
 import {FEED_DEFAULTS} from "./feedPreferences";
@@ -98,6 +100,8 @@ export function MusicProvider({children}:{children:ReactNode}){
  const pendingPreferences=useRef<Partial<UserSettings>>({});const pendingPreferenceOperations=useRef<Record<string,PreferenceIntent>>({});const settingsQueue=useRef<Promise<void>>(Promise.resolve());const settingsVersion=useRef(0);
  const pendingFavorites=useRef<Record<string,FavoriteIntent>>({});const favoriteRevisions=useRef<Record<string,number>>({});const favoritesQueue=useRef<Promise<void>>(Promise.resolve());
  const favoriteStages=useRef(new Set<string>());
+ const favoriteDeliveries=useRef<Record<string,FavoriteIntent>>({});
+ const companionQueue=useRef(new Map<string,{owner:string;track:MusicTrack}>()),companionJobs=useRef(new Map<string,AbortController>());
  const autoplayRequest=useRef<Promise<void>|null>(null);const autoplayRun=useRef(0);const repeatAnchorEntry=useRef<string|null>(null);
  const failedAutomatic=useRef(new Map<string,number>());const automaticPlaybackEntry=useRef<string|null>(null);const automaticFailures=useRef(0);
  const preparedQueueAudio=useRef(new Map<string,PreparedQueueAudio>());
@@ -216,7 +220,8 @@ export function MusicProvider({children}:{children:ReactNode}){
  // eslint-disable-next-line react-hooks/exhaustive-deps
  },[settings.audioTechnology]);
  function reportError(error:unknown,context:ErrorContext="page",retry?:()=>void){if(account&&activeAccountId.current!==account.id)return;setToast("");setNotice({issue:userIssue(error,context),retry});}
- function switchAccount(user:Account|null){if(activeAccountId.current===(user?.id||null))return;pendingHandoff.current?.abort();pendingHandoff.current=null;setPreparingTrack(null);clearPreparedQueueAudio();autoplayRequest.current=null;repeatAnchorEntry.current=null;failedAutomatic.current.clear();automaticFailures.current=0;automaticPlaybackEntry.current=null;favoriteStages.current.clear();lyricTimingOwner.current=null;cancelPlaybackRecovery();saveListening(false);flushListen(false,true);listeningSync.current?.stop();listeningSync.current=null;if(sleepTimer.current)clearTimeout(sleepTimer.current);sleepUntil.current=null;setSleepMinutes(null);restoredPosition.current=0;const initial={...DEFAULT_SETTINGS,...(user?cachedPreferences(user.id):{})};const old=activeAccountId.current;passiveReads.current?.coordinator.dispose();passiveReads.current=null;activeAccountId.current=user?.id||null;accountGeneration.current++;generation.current++;settingsVersion.current++;smartQueueRequest.current++;smartQueuePending.current=false;setSmartQueueBusy(false);tasteEvidence.current={history:[],feedback:[]};tasteVersion.current++;tasteSync.current=null;lastTasteClearAt.current=null;lastFeedbackClearAt.current=null;removedFeedback.current.clear();parked.current=[];setParkedPicks([]);resolveController.current?.abort();for(const controller of accountRequests.current)controller.abort();accountRequests.current.clear();downloadManager.current?.manager.dispose();downloadManager.current=null;downloadSnapshot.current={};downloadStore.clear();smartController.current?.abort();nextPlan.current.clear();autoplayRetry.current.clear();requestedDownloads.current.clear();sourceFlights.current.clear();indexFlights.current.clear();revokePartialPlayback();likeJobs.current.clear();pendingFavorites.current={};favoriteRevisions.current={};favoritesQueue.current=Promise.resolve();pendingPreferences.current={};pendingPreferenceOperations.current={};preferenceBase.current={};serverPreferences.current={};serverPreferenceRevision.current=undefined;preferenceBaseRevisions.current={};serverPreferenceFieldRevisions.current={};settingsQueue.current=Promise.resolve();if(old)clearResources(old);readySources.current.clear();aliases.current={};setAliasesRevision(version=>version+1);activeSource.current?.release?.();activeSource.current=null;playbackWatchdog.current.clear();audio.current?.pause();if(audio.current)audio.current.src="";runtime.current={...runtime.current,account:user,track:null,status:"idle",queue:[],currentEntryId:null,settings:initial,volume:initial.volume??.8,shuffle:initial.shuffle??false,repeat:initial.repeat??"off"};audible.current={eventId:"",sequence:0,ms:0,totalMs:0,terminal:false,last:performance.now(),media:0,context:"direct",contextId:null as string|null};setTrack(null);setQueue([]);setCurrentEntryId(null);setPosition(0);setDuration(0);setStatus("idle");setDownloads({});likedRef.current=new Set();favoriteVersion.current++;setLiked(new Set());setSettings(initial);setVolumeState(initial.volume??.8);setShuffleState(initial.shuffle??false);setRepeatState(initial.repeat??"off");if(audioEngine.current)audioEngine.current.setVolume(initial.volume??.8);else if(audio.current)audio.current.volume=initial.volume??.8;setModal(null);setNotice(null);setToast("");setArtistChoiceVersion(artistChoiceKey(initial));}
+ function reportSyncError(error:unknown,retry?:()=>void){if(error instanceof Error&&error.name==="AbortError")return;if(["connection","offline","busy"].includes(userIssue(error,"save").kind))return;reportError(error,"save",retry);}
+ function switchAccount(user:Account|null){if(activeAccountId.current===(user?.id||null))return;pendingHandoff.current?.abort();pendingHandoff.current=null;setPreparingTrack(null);clearPreparedQueueAudio();autoplayRequest.current=null;repeatAnchorEntry.current=null;failedAutomatic.current.clear();automaticFailures.current=0;automaticPlaybackEntry.current=null;favoriteStages.current.clear();favoriteDeliveries.current={};companionQueue.current.clear();companionJobs.current.clear();lyricTimingOwner.current=null;cancelPlaybackRecovery();saveListening(false);flushListen(false,true);listeningSync.current?.stop();listeningSync.current=null;if(sleepTimer.current)clearTimeout(sleepTimer.current);sleepUntil.current=null;setSleepMinutes(null);restoredPosition.current=0;const initial={...DEFAULT_SETTINGS,...(user?cachedPreferences(user.id):{})};const old=activeAccountId.current;passiveReads.current?.coordinator.dispose();passiveReads.current=null;activeAccountId.current=user?.id||null;accountGeneration.current++;generation.current++;settingsVersion.current++;smartQueueRequest.current++;smartQueuePending.current=false;setSmartQueueBusy(false);tasteEvidence.current={history:[],feedback:[]};tasteVersion.current++;tasteSync.current=null;lastTasteClearAt.current=null;lastFeedbackClearAt.current=null;removedFeedback.current.clear();parked.current=[];setParkedPicks([]);resolveController.current?.abort();for(const controller of accountRequests.current)controller.abort();accountRequests.current.clear();downloadManager.current?.manager.dispose();downloadManager.current=null;downloadSnapshot.current={};downloadStore.clear();smartController.current?.abort();nextPlan.current.clear();autoplayRetry.current.clear();requestedDownloads.current.clear();sourceFlights.current.clear();indexFlights.current.clear();revokePartialPlayback();likeJobs.current.clear();pendingFavorites.current={};favoriteRevisions.current={};favoritesQueue.current=Promise.resolve();pendingPreferences.current={};pendingPreferenceOperations.current={};preferenceBase.current={};serverPreferences.current={};serverPreferenceRevision.current=undefined;preferenceBaseRevisions.current={};serverPreferenceFieldRevisions.current={};settingsQueue.current=Promise.resolve();if(old)clearResources(old);readySources.current.clear();aliases.current={};setAliasesRevision(version=>version+1);activeSource.current?.release?.();activeSource.current=null;playbackWatchdog.current.clear();audio.current?.pause();if(audio.current)audio.current.src="";runtime.current={...runtime.current,account:user,track:null,status:"idle",queue:[],currentEntryId:null,settings:initial,volume:initial.volume??.8,shuffle:initial.shuffle??false,repeat:initial.repeat??"off"};audible.current={eventId:"",sequence:0,ms:0,totalMs:0,terminal:false,last:performance.now(),media:0,context:"direct",contextId:null as string|null};setTrack(null);setQueue([]);setCurrentEntryId(null);setPosition(0);setDuration(0);setStatus("idle");setDownloads({});likedRef.current=new Set();favoriteVersion.current++;setLiked(new Set());setSettings(initial);setVolumeState(initial.volume??.8);setShuffleState(initial.shuffle??false);setRepeatState(initial.repeat??"off");if(audioEngine.current)audioEngine.current.setVolume(initial.volume??.8);else if(audio.current)audio.current.volume=initial.volume??.8;setModal(null);setNotice(null);setToast("");setArtistChoiceVersion(artistChoiceKey(initial));}
  function accountReadCoordinator(accountId:string){
   if(passiveReads.current?.accountId!==accountId){passiveReads.current?.coordinator.dispose();passiveReads.current={accountId,coordinator:new AccountReadCoordinator(accountId)};}
   return passiveReads.current.coordinator;
@@ -360,6 +365,7 @@ export function MusicProvider({children}:{children:ReactNode}){
   const epoch=accountGeneration.current;
   const operation=favoritesQueue.current.catch(()=>{}).then(async()=>{
    if(epoch!==accountGeneration.current||likeJobs.current.size||signal?.aborted)return;
+   for(const [id,intent]of Object.entries(favoriteDeliveries.current)){if(epoch!==accountGeneration.current||signal?.aborted)return;await sendFavoriteIntent(accountId,id,intent);}
    const version=favoriteVersion.current,draft=await readFavoriteDraft(accountId);
    if(epoch!==accountGeneration.current||version!==favoriteVersion.current||signal?.aborted)return;
    pendingFavorites.current=mergeFavoriteIntents(draft?.pending,pendingFavorites.current);favoriteRevisions.current=mergeFavoriteRevisions(draft?.revisions,favoriteRevisions.current);
@@ -465,6 +471,7 @@ export function MusicProvider({children}:{children:ReactNode}){
    void managerFor(user.id).hydrated.catch(error=>{if(current())reportError(error,"download");});
    const reads=readDevice(user.id),picksBefore=parked.current;
    const [savedAliases,clearMarker,favoriteDraft,favorites,draft,cached]=await reads.essential;if(!current())return;
+   const deliveries=await readFavoriteDeliveries(user.id);if(!current())return;favoriteDeliveries.current={...deliveries,...favoriteDeliveries.current};
    const mergedAliases={...savedAliases,...aliases.current};if(Object.keys(mergedAliases).some(key=>mergedAliases[key]!==aliases.current[key])){aliases.current=mergedAliases;setAliasesRevision(version=>version+1);}
    if(typeof clearMarker==="string"&&Number.isFinite(Date.parse(clearMarker))&&(!lastTasteClearAt.current||Date.parse(clearMarker)>Date.parse(lastTasteClearAt.current)))lastTasteClearAt.current=clearMarker;
    if(preferencesBefore===settingsVersion.current&&(draft||cached)){restorePreferenceMetadata(draft);if(draft?.pending)pendingPreferences.current={...settingsFields(draft.pendingPatch||draft.settings),...pendingPreferences.current};applySettings({...DEFAULT_SETTINGS,...fullSettings(draft?.settings||cached),...pendingPreferences.current});}
@@ -481,11 +488,11 @@ export function MusicProvider({children}:{children:ReactNode}){
    beginClientJourney("bootstrap");const data=await requestJson<{profile:Account}>("/api/v2/bootstrap",{signal:controller.signal},{context:"account"});finishClientJourney("bootstrap");const user=data.profile;if(!user?.id)throw new UserFacingError(responseIssue(502,null,"account"));if(!live)return;switchAccount(user);setAccount(user);setOffline(false);setError(null);void rememberAccount(user).catch(()=>{});await restoreDevice(user);
    if(live&&!controller.signal.aborted)setBooting(false);
    // Each reconciler retains its account/revision guards; none gates page use.
-   void syncSettings(user.id,controller.signal).catch(e=>{if(!controller.signal.aborted&&live)reportError(e,"save",()=>setConnectionVersion(v=>v+1));});
-   void syncFavorites(user.id,controller.signal).catch(e=>{if(live&&!controller.signal.aborted)reportError(e,"page",()=>setConnectionVersion(v=>v+1));});
+   void syncSettings(user.id,controller.signal).catch(e=>{if(!controller.signal.aborted&&live)reportSyncError(e,()=>setConnectionVersion(v=>v+1));});
+   void syncFavorites(user.id,controller.signal).catch(e=>{if(live&&!controller.signal.aborted)reportSyncError(e,()=>setConnectionVersion(v=>v+1));});
    void syncTasteEvidence(user.id).catch(()=>{});
-  }catch(e){if(controller.signal.aborted)return;if(userIssue(e).kind==="session"){if(live){await forgetActiveAccount().catch(()=>{});switchAccount(null);setAccount(null);setError(null);}return;}const saved=await remembered;if(saved&&live){switchAccount(saved);setAccount(saved);setOffline(true);await restoreDevice(saved);reportError(e,"account",()=>setConnectionVersion(v=>v+1));}else if(live)setError(userMessage(e,"account"));}finally{if(live)setBooting(false);}})();
-  const online=()=>{passiveReads.current?.coordinator.invalidate();autoplayRetry.current.clear();setConnectionVersion(v=>v+1);};const offlineEvent=()=>setOffline(true);window.addEventListener("online",online);window.addEventListener("offline",offlineEvent);
+  }catch(e){if(controller.signal.aborted)return;if(userIssue(e).kind==="session"){if(live){await forgetActiveAccount().catch(()=>{});switchAccount(null);setAccount(null);setError(null);}return;}const saved=await remembered;if(saved&&live){switchAccount(saved);setAccount(saved);setOffline(true);await restoreDevice(saved);}else if(live)setError(userMessage(e,"account"));}finally{if(live)setBooting(false);}})();
+  const online=()=>{passiveReads.current?.coordinator.invalidate();autoplayRetry.current.clear();setConnectionVersion(v=>v+1);drainOfflineCompanions();};const offlineEvent=()=>setOffline(true);window.addEventListener("online",online);window.addEventListener("offline",offlineEvent);
   return()=>{live=false;controller.abort();window.removeEventListener("online",online);window.removeEventListener("offline",offlineEvent);};
  },[connectionVersion]);
  useEffect(()=>{const engineFor=(element:HTMLAudioElement)=>new MediaAudioEngine(element,{onBackgroundInterruption:()=>{if(audio.current===element)resetNativeMedia.current();}});let a=new Audio();a.preload="metadata";a.defaultPlaybackRate=1;a.playbackRate=1;a.preservesPitch=true;a.volume=.8;audio.current=a;audioEngine.current=engineFor(a);audioEngine.current.setVolume(runtime.current.volume);let watchdog:ReturnType<typeof setTimeout>|null=null;let watchdogAnchor:{source:unknown;token:number;url:string;position:number}|null=null;
@@ -1050,33 +1057,48 @@ export function MusicProvider({children}:{children:ReactNode}){
  async function ensureRecording(t:MusicTrack):Promise<MusicTrack>{const signal=new AbortController().signal;return indexFlights.current.run(JSON.stringify([activeAccountId.current,aliasKey(t),t.title,t.artists,t.version,t.durationMs]),signal,()=>indexRecording(t));}
  async function indexRecording(t:MusicTrack):Promise<MusicTrack>{const id=effectiveId(t);const ready=readySources.current.get(id);if(ready)return ready.track;if(isUuid(id))return {...t,id};const owner=activeAccountId.current,epoch=accountGeneration.current;const result=await accountJson<{recording:Record<string,unknown>}>("/api/v2/recordings/index",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({reference:t.reference,expected:{title:t.title,artists:t.artists,artistsComplete:t.artistsComplete,version:t.version,durationMs:t.durationMs||undefined}})},"save",owner);if(!result.recording)throw new UserFacingError(responseIssue(502,null,"save"));const canonical={...t,...musicTrack(result.recording)};if(aliases.current[aliasKey(t)]!==canonical.id){aliases.current[aliasKey(t)]=canonical.id;setAliasesRevision(version=>version+1);}if(owner)await localWrite(owner,"aliases",aliases.current).catch(()=>{});if(epoch!==accountGeneration.current)throw new DOMException("Account changed","AbortError");return canonical;}
  async function sendFavoriteIntent(accountId:string,initial:string,intent:FavoriteIntent):Promise<boolean>{
-  const epoch=accountGeneration.current,operation=accountId+":"+initial;if(activeAccountId.current!==accountId||likeJobs.current.has(operation))return false;
+  const epoch=accountGeneration.current,operation=accountId+":"+initial;if(activeAccountId.current!==accountId||navigator.onLine===false||likeJobs.current.has(operation))return false;
+  const predecessor=favoriteDeliveries.current[initial];
+  if(predecessor&&predecessor.operationId!==intent.operationId){await sendFavoriteIntent(accountId,initial,predecessor);if(epoch!==accountGeneration.current||favoriteDeliveries.current[initial])return false;intent=pendingFavorites.current[initial]||intent;}
+  if(likeJobs.current.has(operation))return false;
   likeJobs.current.add(operation);let canonicalKey:string|undefined;
   try{
-   const canonical=await ensureRecording(intent.track);if(epoch!==accountGeneration.current||pendingFavorites.current[initial]?.operationId!==intent.operationId)return false;
+   const canonical=await ensureRecording(intent.track);if(epoch!==accountGeneration.current||pendingFavorites.current[initial]?.operationId!==intent.operationId&&favoriteDeliveries.current[initial]?.operationId!==intent.operationId)return false;
    const id=canonical.id,key=accountId+":"+id;if(key!==operation){if(likeJobs.current.has(key))return false;likeJobs.current.add(key);canonicalKey=key;}
    if(initial!==id){const next={...pendingFavorites.current};delete next[initial];next[id]={...intent,track:canonical};pendingFavorites.current=next;const liked=new Set(likedRef.current);liked.delete(initial);likedRef.current=favoriteOverlay(liked,pendingFavorites.current,effectiveId);setLiked(likedRef.current);}
    await writeFavoriteDraft(accountId,likedRef.current,pendingFavorites.current,favoriteRevisions.current);
+   const dispatched={...intent,track:canonical};await writeFavoriteDelivery(accountId,id,dispatched);if(epoch!==accountGeneration.current)return false;favoriteDeliveries.current={...favoriteDeliveries.current,[id]:dispatched};
    const receipt=await accountJson<{recordingId?:string;liked?:boolean;operationId?:string;accepted?:boolean;revision?:number;conflict?:boolean}>("/api/v2/library",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({recordingId:id,liked:intent.liked,operationId:intent.operationId,baseRevision:intent.baseRevision??0})},"save",accountId);
    if(epoch!==accountGeneration.current)return false;
    if(!receipt||receipt.operationId!==intent.operationId||receipt.accepted!==true||typeof receipt.liked!=="boolean"||receipt.recordingId!==id||!Number.isSafeInteger(receipt.revision)||receipt.revision!<0)throw new UserFacingError(responseIssue(502,null,"save"));
    await acknowledgeFavoriteDraft(accountId,intent.operationId,{recordingId:id,liked:receipt.liked!,revision:receipt.revision!});favoriteRevisions.current=mergeFavoriteRevisions(favoriteRevisions.current,{[id]:receipt.revision!});
    if(epoch!==accountGeneration.current)return false;
    pendingFavorites.current=acknowledgeFavorite(pendingFavorites.current,id,intent.operationId);
+   const newer=pendingFavorites.current[id];
+   // A later press on this device follows our own receipt, so it uses the
+   // confirmed revision instead of conflicting with the operation just sent.
+   if(newer&&newer.operationId!==intent.operationId)pendingFavorites.current={...pendingFavorites.current,[id]:{...newer,baseRevision:Math.max(newer.baseRevision??0,receipt.revision!)}};
    const confirmed=new Set(likedRef.current);if(receipt.liked===true)confirmed.add(id);else if(receipt.liked===false)confirmed.delete(id);
    likedRef.current=favoriteOverlay(confirmed,pendingFavorites.current,effectiveId);setLiked(likedRef.current);
    await writeFavoriteDraft(accountId,likedRef.current,pendingFavorites.current,favoriteRevisions.current);
-   if(epoch!==accountGeneration.current)return false;invalidateResources(accountId);setNotice(null);if(receipt.conflict)notify("This song changed on another device. Its newer library choice was kept.");return !receipt.conflict;
-  }finally{if(epoch===accountGeneration.current){likeJobs.current.delete(operation);if(canonicalKey)likeJobs.current.delete(canonicalKey);}}
+   if(epoch!==accountGeneration.current)return false;await clearFavoriteDelivery(accountId,id,intent.operationId);if(epoch!==accountGeneration.current)return false;const deliveries={...favoriteDeliveries.current};delete deliveries[id];favoriteDeliveries.current=deliveries;
+   if(epoch!==accountGeneration.current)return false;invalidateResources(accountId);setNotice(null);if(receipt.conflict&&!pendingFavorites.current[id])notify("This song changed on another device. Its newer library choice was kept.");return !receipt.conflict;
+  }finally{if(epoch===accountGeneration.current){likeJobs.current.delete(operation);if(canonicalKey)likeJobs.current.delete(canonicalKey);const id=effectiveId(intent.track),next=pendingFavorites.current[id]||pendingFavorites.current[initial];if(next&&next.operationId!==intent.operationId&&!favoriteDeliveries.current[id]&&!favoriteDeliveries.current[initial])void sendFavoriteIntent(accountId,pendingFavorites.current[id]?id:initial,next).catch(error=>{if(epoch===accountGeneration.current)reportSyncError(error,()=>void syncFavorites(accountId));});}}
  }
  async function toggleLike(t:MusicTrack){
   const owner=runtime.current.account;if(!owner){reportError(new UserFacingError(responseIssue(401,null)));return;}
-  const epoch=accountGeneration.current,id=effectiveId(t),stage=owner.id+":"+id;if(likeJobs.current.has(stage)||favoriteStages.current.has(stage))return;favoriteStages.current.add(stage);
+  const epoch=accountGeneration.current,id=effectiveId(t),stage=owner.id+":"+id;if(favoriteStages.current.has(stage))return;favoriteStages.current.add(stage);
+  // Suppress duplicate handlers in this event only. A later gesture must work
+  // even if device storage or account sync is still finishing the prior one.
+  queueMicrotask(()=>{if(epoch===accountGeneration.current)favoriteStages.current.delete(stage);});
   favoriteVersion.current++;const intent=createFavoriteIntent(owner.id,t,!likedRef.current.has(id),favoriteRevisions.current[id]||0);pendingFavorites.current={...pendingFavorites.current,[id]:intent};
   likedRef.current=favoriteOverlay(likedRef.current,pendingFavorites.current,effectiveId);setLiked(likedRef.current);
-  try{await writeFavoriteDraft(owner.id,likedRef.current,pendingFavorites.current,favoriteRevisions.current);if(epoch!==accountGeneration.current)return;const accepted=await sendFavoriteIntent(owner.id,id,intent);if(epoch===accountGeneration.current&&accepted)notify(intent.liked?"Added to liked songs.":"Removed from liked songs.");}
-  catch(error){if(epoch!==accountGeneration.current)return;const issue=userIssue(error,"save");reportError(["connection","offline"].includes(issue.kind)?new UserFacingError({kind:"connection",title:"Your library change is saved on this device.",message:"Reconnect to sync this change with your account. Your choice will still be here when you return.",action:"Save to account"}):error,"save",()=>void syncFavorites(owner.id));}
-  finally{favoriteStages.current.delete(stage);}
+  try{await writeFavoriteDraft(owner.id,likedRef.current,pendingFavorites.current,favoriteRevisions.current);}
+  catch(error){if(epoch===accountGeneration.current)reportError(error,"save");return;}
+  finally{if(epoch===accountGeneration.current)favoriteStages.current.delete(stage);}
+  if(epoch!==accountGeneration.current)return;
+  notify(intent.liked?"Added to liked songs.":"Removed from liked songs.");warmResourceArtwork(t);
+  try{await sendFavoriteIntent(owner.id,id,intent);}catch(error){if(epoch===accountGeneration.current)reportSyncError(error,()=>void syncFavorites(owner.id));}
  }
 
  async function updateSettings(patch:Partial<UserSettings>,guard?:ArtistChoiceEditGuard){
@@ -1087,26 +1109,43 @@ export function MusicProvider({children}:{children:ReactNode}){
   pendingPreferences.current={...pendingPreferences.current,...clean};pendingPreferenceOperations.current=mergePreferenceIntents(pendingPreferenceOperations.current,createPreferenceIntents(accountId,clean,preferenceSyncMetadata()));settingsVersion.current++;
   const updated={...runtime.current.settings,...clean};applySettings(updated);
   if(clean.audioTechnology!==undefined)void applyAudioTechnology(audioTechnology(clean.audioTechnology)).catch(error=>notify(error instanceof Error?error.message:"This sound could not be enabled."));
-  let locallySaved=false;const saved=writePreferenceDraft(accountId,updated,true,pendingPreferences.current,preferenceSyncMetadata()).then(()=>{locallySaved=true;});void saved.catch(()=>{});
-  await new Promise<void>(resolve=>setTimeout(resolve,180));
+  const saved=writePreferenceDraft(accountId,updated,true,pendingPreferences.current,preferenceSyncMetadata());void saved.catch(()=>{});
+  const debounce=new Promise<void>(resolve=>setTimeout(resolve,180));
   const operation=settingsQueue.current.catch(()=>{}).then(async()=>{
-   await saved;if(epoch!==accountGeneration.current||runtime.current.account?.id!==accountId)return;
+   await saved;await debounce;if(epoch!==accountGeneration.current||runtime.current.account?.id!==accountId||navigator.onLine===false)return;
    await sendPreferenceChanges(accountId);
   });settingsQueue.current=operation.catch(()=>{});
-  // A durable local choice is successful even while account sync is unavailable.
-  // Its pending journal remains intact and reconnecting retries it quietly.
-  try{await operation;}catch(error){if(epoch!==accountGeneration.current)return;if(locallySaved&&["connection","offline","storage"].includes(userIssue(error).kind))return;throw error;}
+  void operation.catch(error=>{if(epoch===accountGeneration.current)reportSyncError(error,()=>void syncSettings(accountId));});
+  // Completing a settings action waits only for its local journal. Account
+  // reconciliation cannot hold settings controls or a completed save open.
+  await saved;
+ }
+ function prepareOfflineCompanions(accountId:string,t:MusicTrack){
+  warmResourceArtwork(t);if(activeAccountId.current!==accountId)return;
+  const id=effectiveId(t),key=accountId+":"+id;if(companionQueue.current.has(key)||companionJobs.current.has(key))return;
+  companionQueue.current.set(key,{owner:accountId,track:{...t,id}});drainOfflineCompanions();
+ }
+ function drainOfflineCompanions(){
+  // A large saved library can need its companions backfilled. Two background
+  // requests at a time leave room for visible pages and audio transfers.
+  if(navigator.onLine===false)return;
+  while(companionJobs.current.size<2&&companionQueue.current.size){
+   const [key,{owner,track}]=companionQueue.current.entries().next().value!;companionQueue.current.delete(key);if(activeAccountId.current!==owner)continue;
+   const epoch=accountGeneration.current,controller=new AbortController();companionJobs.current.set(key,controller);accountRequests.current.add(controller);warmResourceArtwork(track);
+   void prefetchPreferredReadings(track,runtime.current.settings,controller.signal,owner).catch(()=>{}).finally(()=>{accountRequests.current.delete(controller);if(companionJobs.current.get(key)===controller)companionJobs.current.delete(key);if(epoch===accountGeneration.current)drainOfflineCompanions();});
+  }
  }
  function managerFor(accountId:string){
   const previous=downloadManager.current;if(previous?.accountId===accountId)return previous;
   previous?.manager.dispose();const epoch=accountGeneration.current;
-  const manager=new DurableDownloadManager({accountId,resolve:(t,signal,options)=>resolve(t,signal,options),onChange:entries=>{if(epoch===accountGeneration.current&&activeAccountId.current===accountId){downloadSnapshot.current=entries;downloadStore.publish(entries);const membership=downloadStore.getMembershipSnapshot();setDownloads(previous=>previous===membership?previous:membership);}},onError:(error)=>{if(epoch===accountGeneration.current&&activeAccountId.current===accountId)reportError(error,"download");}});
+  const companions=new Set<string>();
+  const manager=new DurableDownloadManager({accountId,resolve:(t,signal,options)=>resolve(t,signal,options),onChange:entries=>{if(epoch===accountGeneration.current&&activeAccountId.current===accountId){downloadSnapshot.current=entries;downloadStore.publish(entries);const membership=downloadStore.getMembershipSnapshot();setDownloads(previous=>previous===membership?previous:membership);for(const entry of Object.values(entries))if(entry.status==="ready"&&entry.requested!==false&&!companions.has(entry.track.id)){companions.add(entry.track.id);prepareOfflineCompanions(accountId,entry.track);}}},onError:(error)=>{if(epoch===accountGeneration.current&&activeAccountId.current===accountId)reportError(error,"download");}});
   const hydrated=manager.hydrate();void hydrated.catch(()=>{});const value={accountId,manager,hydrated};downloadManager.current=value;
   manager.setPriorities(upcomingQueue(runtime.current.queue,runtime.current.currentEntryId).map(entry=>effectiveId(entry.track)),runtime.current.track?effectiveId(runtime.current.track):undefined);
   return value;
  }
  function requestDownload(t:MusicTrack){const owner=activeAccountId.current;if(!owner)return;const id=effectiveId(t),key=owner+":"+id;if(removeJobs.current.has(key)||requestedDownloads.current.has(key))return;const current=downloadSnapshot.current[id];if(current?.status==="ready"&&current.requested!==false){notify("This recording is already saved on your device.");return;}if(current?.requested!==false&&current&&["queued","resolving","downloading"].includes(current.status))return;const managed=managerFor(owner),epoch=accountGeneration.current;
-  void navigator.storage?.persist?.().catch(()=>{});const task=managed.hydrated.then(()=>{if(epoch!==accountGeneration.current||requestedDownloads.current.get(key)!==task)return;return managed.manager.enqueue({...t,id},{mode:"full",requested:true,priority:100});}).then(()=>{if(epoch===accountGeneration.current&&requestedDownloads.current.get(key)===task&&downloadSnapshot.current[effectiveId(t)]?.status==="ready")notify("Saved on this device. Ready for the offline hours.");}).catch(error=>{if(epoch===accountGeneration.current&&error?.name!=="AbortError")reportError(error,"download",()=>requestDownload(t));}).finally(()=>{if(requestedDownloads.current.get(key)===task)requestedDownloads.current.delete(key);});requestedDownloads.current.set(key,task);
+  prepareOfflineCompanions(owner,t);void navigator.storage?.persist?.().catch(()=>{});const task=managed.hydrated.then(()=>{if(epoch!==accountGeneration.current||requestedDownloads.current.get(key)!==task)return;return managed.manager.enqueue({...t,id},{mode:"full",requested:true,priority:100});}).then(()=>{if(epoch===accountGeneration.current&&requestedDownloads.current.get(key)===task&&downloadSnapshot.current[effectiveId(t)]?.status==="ready")notify("Saved on this device. Ready for the offline hours.");}).catch(error=>{if(epoch===accountGeneration.current&&error?.name!=="AbortError")reportError(error,"download",()=>requestDownload(t));}).finally(()=>{if(requestedDownloads.current.get(key)===task)requestedDownloads.current.delete(key);});requestedDownloads.current.set(key,task);
  }
  function pauseDownload(id:string){const managed=downloadManager.current;if(managed)void managed.manager.pause(id).catch(error=>reportError(error,"download"));}
  function resumeDownload(id:string){const managed=downloadManager.current;if(managed)void managed.manager.resume(id).catch(error=>{if(error?.name!=="AbortError")reportError(error,"download",()=>resumeDownload(id));});}

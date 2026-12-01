@@ -11,7 +11,7 @@ import { LyricFlights } from "./lyricFlight";
 import { LYRIC_REQUEST_TIMEOUT_MS, lyricRetryAfter, waitForLyrics } from "../lyrics/transport";
 import { lyricRetryDelay,preserveLyricReadingLanguage, preserveLyricReadings } from "./lyricRecovery";
 import type { AutoSyncEvidence } from "../lyrics/autoSync";
-import {chooseReadingLanguage,rememberReadingGuides,type ReadingGuides} from "./readingCache";
+import {chooseReadingLanguage,matchingReadingGuide,rememberReadingGuides,type ReadingGuides} from "./readingCache";
 import {browserOffline} from "../app/resourcePolicy";
 import {LYRIC_WEEK_MS,lyricCacheFresh,lyricProviderCheckedAt} from "./lyricCachePolicy";
 import {stableLyricCacheIdentity} from "./lyricCacheIdentity";
@@ -61,6 +61,7 @@ class LyricLoadError extends UserFacingError {
 let database: Promise<IDBDatabase> | undefined;
 // A blocked device database must not hold lyrics or publication acknowledgement.
 const LYRIC_STORAGE_TIMEOUT_MS = 1000;
+const OFFLINE_LYRICS_MESSAGE="Lyrics have not been saved for this song yet. Open its lyrics while connected to keep them available offline.";
 function validLines(value: unknown): value is PlayerLyricLine[] {
   return Array.isArray(value) && value.length <= 4000 && value.every((line, index) =>
     line && typeof line.text === "string" && Number.isFinite(line.start) && line.start >= 0 &&
@@ -115,8 +116,11 @@ async function readCache(key: string) {
     }
     if(cacheRank(value,key)>0){
      const upgraded = upgradeCachedLyricReadings(value.data, key);
-     const cached={...value,key,data:upgraded,guides:rememberReadingGuides(value.guides,upgraded)} as CacheValue;
-     if(value.key!==key||upgraded!==value.data)await writeCache(cached);else memory.set(key,cached);
+     const guides=rememberReadingGuides(value.guides,upgraded),data=restoreSavedReadingGuide(upgraded,guides);
+     const cached={...value,key,data,guides} as CacheValue;
+     // Saved words are already usable. Migrating their identity or reading
+     // annotations must not hold the view behind another storage transaction.
+     if(value.key!==key||data!==value.data)await writeCache(cached,false);else memory.set(key,cached);
      return memory.get(key) || cached;
     }
   } catch { return undefined; }
@@ -144,6 +148,7 @@ async function writeCache(value: CacheValue, waitForStorage = true) {
   value={...value,checkedAt:lyricProviderCheckedAt(value,previous)};
   value = {...value, data: preserveLyricReadings(previous?.data, value.data)};
   value.guides=rememberReadingGuides({...previous?.guides,...value.guides},value.data);
+  value.data=restoreSavedReadingGuide(value.data,value.guides);
   memory.set(value.key, value);
   const version = owner.write();
   missingMemory.delete(value.key);
@@ -153,6 +158,13 @@ async function writeCache(value: CacheValue, waitForStorage = true) {
   else { background = true; void persistence.finally(() => owner.release()); }
   return value;
   } finally { if (!background) owner.release(); }
+}
+/** A timing refresh does not change pronunciation. Reapply a verified guide
+ * before publishing the new words so readers never lose it between effects. */
+function restoreSavedReadingGuide(data:PlayerLyrics,guides:ReadingGuides){
+ const language=data.readingLanguage;
+ if(!language||!matchingReadingGuide(guides,data,language)||data.lines.every(line=>!line.text.trim()||typeof line.romanized==="string"&&line.readingEngine===readingEngine(language)))return data;
+ return chooseReadingLanguage(data,language,guides,data.readingLanguageSource||"detected");
 }
 async function writeMissingCache(key:string,issue:UserIssue,checkedAt=Date.now(),waitForStorage=true){
  const owner = cacheMemory.acquire(key);
@@ -371,7 +383,7 @@ export function useLyrics(track: MusicTrack | null) {
     let waitingForRetry = false;
     let retryNotBefore = 0;
     let weeklyTimer:ReturnType<typeof setTimeout>|undefined;
-    const retryConnection = () => {if (waitingForRetry && Date.now() >= retryNotBefore && !controller.signal.aborted && document.visibilityState !== "hidden") setRetryVersion(version => version + 1);};
+    const retryConnection = () => {if (waitingForRetry && Date.now() >= retryNotBefore && !browserOffline() && !controller.signal.aborted && document.visibilityState !== "hidden") setRetryVersion(version => version + 1);};
     const checkNextWeek=(checkedAt:number)=>{waitingForRetry=true;retryNotBefore=checkedAt+LYRIC_WEEK_MS;clearTimeout(weeklyTimer);weeklyTimer=setTimeout(retryConnection,Math.max(1000,retryNotBefore-Date.now()));};
     window.addEventListener("online", retryConnection);
     document.addEventListener("visibilitychange", retryConnection);
@@ -384,12 +396,15 @@ export function useLyrics(track: MusicTrack | null) {
       if (cached && !explicitRefresh&&lyricCacheFresh(cached.data.timing,lyricProviderCheckedAt(cached))) {if(cached.data.timing==="plain")checkNextWeek(lyricProviderCheckedAt(cached));return;}
       if(missing&&!explicitRefresh&&lyricCacheFresh("missing",missing.checkedAt)){setResult({key:thisKey,data:null,error:missing.issue.message,loading:false});checkNextWeek(missing.checkedAt);return;}
       if(browserOffline()){
-        if(!cached)setResult({key:thisKey,data:null,error:missing?.issue.message||"Lyrics have not been saved for this song yet. Open its lyrics while connected to keep them available offline.",loading:false});
+        if(!cached)setResult({key:thisKey,data:null,error:missing?.issue.message||OFFLINE_LYRICS_MESSAGE,loading:false});
         waitingForRetry=true;return;
       }
       if (!cached) setResult({ key: thisKey, data: null, error: null, loading: true });
       let attempts = 0;
       while (!controller.signal.aborted) { try {
+        // Connectivity can disappear after hydration or during the last
+        // request. Keep the saved words and let reconnection resume the work.
+        if(browserOffline()){waitingForRetry=true;retryNotBefore=0;return;}
         waitingForRetry = false;
         const request = flights.acquire(thisKey, async signal => {
           const flightOwner = cacheMemory.acquire(thisKey);
@@ -447,7 +462,8 @@ export function useLyrics(track: MusicTrack | null) {
       } catch (error) {
         if (controller.signal.aborted) return;
         cached = memory.get(thisKey) || cached;
-        setResult({ key: thisKey, data: cached?.data || null, error: cached ? null : userMessage(error,"lyrics"), loading: false });
+        setResult({ key: thisKey, data: cached?.data || null, error: cached ? null : browserOffline()?OFFLINE_LYRICS_MESSAGE:userMessage(error,"lyrics"), loading: false });
+        if(browserOffline()){waitingForRetry=true;retryNotBefore=0;return;}
         if(error instanceof UserFacingError&&error.status===404){checkNextWeek(missingMemory.get(thisKey)?.checkedAt||lyricProviderCheckedAt(cached||{savedAt:Date.now()}));setRefreshKey(previous=>previous===thisKey?"":previous);return;}
         const delay = lyricRetryDelay(attempts++, error instanceof UserFacingError ? error.status : undefined, error instanceof LyricLoadError ? error.retryAfterMs : undefined);
         if (delay === undefined) return;
@@ -496,5 +512,8 @@ export function useLyrics(track: MusicTrack | null) {
     if (!input || !key) return;
     await prepareReadings(input, requestedLanguage, signal || new AbortController().signal, accountId);
   }, [input, key]);
-  return { data: result.key === key ? result.data : null, loading: Boolean(track) && (result.key !== key || result.loading), error: result.key === key ? result.error : null, getJapaneseReadings,setReadingLanguage,applyPublishedLyrics,applyAutoSync,retry:()=>{setRefreshKey(key);setRetryVersion(v=>v+1);} };
+  // A prefetched song or a reopened lyric view has its words in memory before
+  // effects run. Render that copy on the first frame of the new view.
+  const data=(key?memory.get(key)?.data:undefined)||(result.key===key?result.data:null);
+  return { data, loading: Boolean(track) && !data && (result.key !== key || result.loading), error: data?null:result.key === key ? result.error : null, getJapaneseReadings,setReadingLanguage,applyPublishedLyrics,applyAutoSync,retry:()=>{setRefreshKey(key);setRetryVersion(v=>v+1);} };
 }

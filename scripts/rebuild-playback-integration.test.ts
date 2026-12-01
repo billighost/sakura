@@ -43,7 +43,7 @@ function song(index=1):MusicTrack{
 }
 
 /** Runs the real provider with deterministic media, storage and React host adapters. */
-async function player(options:{verifiedAccountId?:string;rememberedAccountId?:string;deviceData?:Record<string,unknown>;deferOptionalDeviceReads?:boolean;beforeBootstrap?:(state:{getState:()=>MusicState;deviceReads:Array<{owner:string;key:string}>})=>Promise<void>;deferSpeculative?:boolean;connection?:{saveData?:boolean;effectiveType?:string};random?:()=>number;deferInitialTaste?:boolean;startupPromiseFailure?:boolean;rejectFallbackOnce?:boolean;startupRace?:boolean;deferFirstChunk?:boolean;rejectPlay?:boolean;deferRegistration?:boolean;failFallbackBeforeMetadata?:boolean;bridge?:boolean;deferResolve?:boolean;offline?:boolean;deferMetadata?:boolean;deferSmartQueue?:boolean;smartTracks?:MusicTrack[];recordListening?:boolean;clock?:boolean;remoteSettings?:Record<string,unknown>;preferenceDraft?:PreferenceDraft;deferSettingsPatch?:boolean;deferHistoryClear?:boolean;deferFavoriteStorage?:boolean;failFavoriteStorage?:boolean;favoriteReceipt?:{liked?:boolean;operationId?:string;accepted?:boolean};favoriteResponse?:(change:{recordingId:string;liked:boolean;operationId:string})=>unknown;autoplay?:boolean;unsupportedMediaAction?:string}={}){
+async function player(options:{verifiedAccountId?:string;rememberedAccountId?:string;deviceData?:Record<string,unknown>;deferOptionalDeviceReads?:boolean;beforeBootstrap?:(state:{getState:()=>MusicState;deviceReads:Array<{owner:string;key:string}>})=>Promise<void>;deferSpeculative?:boolean;connection?:{saveData?:boolean;effectiveType?:string};random?:()=>number;deferInitialTaste?:boolean;startupPromiseFailure?:boolean;rejectFallbackOnce?:boolean;startupRace?:boolean;deferFirstChunk?:boolean;rejectPlay?:boolean;deferRegistration?:boolean;failFallbackBeforeMetadata?:boolean;bridge?:boolean;deferResolve?:boolean;offline?:boolean;deferMetadata?:boolean;deferSmartQueue?:boolean;smartTracks?:MusicTrack[];recordListening?:boolean;clock?:boolean;remoteSettings?:Record<string,unknown>;preferenceDraft?:PreferenceDraft;deferSettingsPatch?:boolean;deferHistoryClear?:boolean;deferFavoriteStorage?:boolean;failFavoriteStorage?:boolean;readingWarmupWait?:Promise<void>;favoriteReceipt?:{liked?:boolean;operationId?:string;accepted?:boolean};favoriteResponse?:(change:{recordingId:string;liked:boolean;operationId:string})=>unknown;autoplay?:boolean;unsupportedMediaAction?:string}={}){
  let holdTaste=options.deferInitialTaste===true;const tasteRequests:Array<(response:unknown)=>void>=[];
  let remoteTaste:Record<string,unknown>={feedback:[],tasteEvidence:[],historyClearedAt:null};const historyClears:Array<{accountId:string;period:string;cutoff:number}>=[],historyClearResolvers:Array<()=>void>=[];
  let remoteSettings:Record<string,unknown>={privateSession:!options.recordListening,revision:0,...options.remoteSettings},preferenceDraft=options.preferenceDraft;
@@ -122,12 +122,14 @@ async function player(options:{verifiedAccountId?:string;rememberedAccountId?:st
   "./clientPerformance":{beginClientJourney:()=>{},finishClientJourney:()=>{}},
   "./feedPreferences":{FEED_DEFAULTS},"./listeningEvidence":listeningEvidence,"./smartQueue":smartQueueHelpers,"./autoplay":{...autoplayHelpers,needsAutoplay:(entries:Parameters<typeof autoplayHelpers.needsAutoplay>[0],currentId:string|null)=>options.autoplay===true&&autoplayHelpers.needsAutoplay(entries,currentId)},"./tasteOrdering":tasteOrdering,"../recommendations/personalization":personalization,
   react,"react/jsx-runtime":{jsx:(_type:unknown,props:unknown)=>{const provider=_type as {fixtureContext?:{current:unknown}};if(provider?.fixtureContext)provider.fixtureContext.current=(props as {value:unknown}).value;if(_type===viewProvider){const values=props as {view:MusicView;actions:MusicActions;downloads:DownloadSnapshots};viewValue=values.view;actionsValue=values.actions;downloadValue=values.downloads;}return props;}},"next-auth/react":{signOut:async()=>{loggedOut=true;}},"./types":{musicTrack},
-  "./errors":{requestJson:async(path:string,init:RequestInit={},scope?:{accountId?:string})=>{requests.push(path);requestOwners.push(scope?.accountId);if(path==="/api/v2/bootstrap"||path==="/api/v2/profile"){if(path==="/api/v2/bootstrap")await options.beforeBootstrap?.({getState:()=>value,deviceReads});if(!navigator.onLine)throw new Error("Offline profile request");return {profile:{id:profileId}};}if(path==="/api/v2/taste"){if(holdTaste){holdTaste=false;return new Promise(resolve=>tasteRequests.push(resolve));}return remoteTaste;}if(path==="/api/v2/library/state")return {favoriteStates:Object.fromEntries([...remoteFavorites].map(id=>[id,{liked:true,revision:1}]))};if(path==="/api/v2/library"){const change=JSON.parse(String(init.body));favoriteRequests.push(change);const receipt=(options.favoriteResponse?options.favoriteResponse(change):{...change,accepted:true,revision:Number(change.baseRevision??0)+1,...options.favoriteReceipt}) as {liked?:boolean;accepted?:boolean};if(receipt?.accepted===true&&typeof receipt.liked==="boolean"){if(receipt.liked)remoteFavorites.add(change.recordingId);else remoteFavorites.delete(change.recordingId);}return receipt;}if(path==="/api/v2/settings"){if(!init.body)return {settings:remoteSettings};const body=JSON.parse(String(init.body));if(options.deferSettingsPatch)return new Promise((resolve,reject)=>settingsRequests.push({body,resolve,reject}));const {expectedRevision,...patch}=body;if(expectedRevision!==undefined&&expectedRevision!==remoteSettings.revision)throw Object.assign(new UserFacingError(responseIssue(409,null)),{status:409});remoteSettings={...remoteSettings,...patch,revision:Number(remoteSettings.revision)+1,fieldRevisions:{...preferenceFieldRevisions(remoteSettings),...Object.fromEntries(Object.keys(patch).map(key=>[key,Number(remoteSettings.revision)+1]))}};return {settings:remoteSettings};}if(path==="/api/v2/smart-queue"){const body=JSON.parse(String(init.body));const tracks=(options.smartTracks||[song(4),song(5)]).map(track=>resolved(track).recording);return options.deferSmartQueue?new Promise(resolve=>smartRequests.push({body,resolve})):{tracks,reason:"Chosen from your fixture listening"};}if(path==="/api/auth/session")return loggedOut?{}:{user:{id:profileId}};if(path==="/api/v2/recordings/resolve"){const track=song(Number(JSON.parse(String(init.body)).reference.id));return options.deferResolve?new Promise((resolve,reject)=>resolvers.push({track,resolve,reject,signal:init.signal!})):resolved(track);}throw new Error("Unexpected request "+path);},userIssue,userMessage:(error:Error)=>error.message,UserFacingError,responseIssue},
+  "./errors":{requestJson:async(path:string,init:RequestInit={},scope?:{accountId?:string})=>{requests.push(path);requestOwners.push(scope?.accountId);if(path==="/api/v2/bootstrap"||path==="/api/v2/profile"){if(path==="/api/v2/bootstrap")await options.beforeBootstrap?.({getState:()=>value,deviceReads});if(!navigator.onLine)throw new Error("Offline profile request");return {profile:{id:profileId}};}if(path==="/api/v2/taste"){if(holdTaste){holdTaste=false;return new Promise(resolve=>tasteRequests.push(resolve));}return remoteTaste;}if(path==="/api/v2/library/state")return {favoriteStates:Object.fromEntries([...remoteFavorites].map(id=>[id,{liked:true,revision:1}]))};if(path==="/api/v2/library"){const change=JSON.parse(String(init.body));favoriteRequests.push(change);const receipt=await (options.favoriteResponse?options.favoriteResponse(change):{...change,accepted:true,revision:Number(change.baseRevision??0)+1,...options.favoriteReceipt}) as {liked?:boolean;accepted?:boolean};if(receipt?.accepted===true&&typeof receipt.liked==="boolean"){if(receipt.liked)remoteFavorites.add(change.recordingId);else remoteFavorites.delete(change.recordingId);}return receipt;}if(path==="/api/v2/settings"){if(!init.body)return {settings:remoteSettings};const body=JSON.parse(String(init.body));if(options.deferSettingsPatch)return new Promise((resolve,reject)=>settingsRequests.push({body,resolve,reject}));const {expectedRevision,...patch}=body;if(expectedRevision!==undefined&&expectedRevision!==remoteSettings.revision)throw Object.assign(new UserFacingError(responseIssue(409,null)),{status:409});remoteSettings={...remoteSettings,...patch,revision:Number(remoteSettings.revision)+1,fieldRevisions:{...preferenceFieldRevisions(remoteSettings),...Object.fromEntries(Object.keys(patch).map(key=>[key,Number(remoteSettings.revision)+1]))}};return {settings:remoteSettings};}if(path==="/api/v2/smart-queue"){const body=JSON.parse(String(init.body));const tracks=(options.smartTracks||[song(4),song(5)]).map(track=>resolved(track).recording);return options.deferSmartQueue?new Promise(resolve=>smartRequests.push({body,resolve})):{tracks,reason:"Chosen from your fixture listening"};}if(path==="/api/auth/session")return loggedOut?{}:{user:{id:profileId}};if(path==="/api/v2/recordings/resolve"){const track=song(Number(JSON.parse(String(init.body)).reference.id));return options.deferResolve?new Promise((resolve,reject)=>resolvers.push({track,resolve,reject,signal:init.signal!})):resolved(track);}throw new Error("Unexpected request "+path);},userIssue,userMessage:(error:Error)=>error.message,UserFacingError,responseIssue},
   "./preferenceReceipt":{validPreferenceReceipt},
   "./preferences":{mergePreferenceIntents,acknowledgePreferenceIntents:async(_owner:string,operations:Record<string,PreferenceIntent>)=>{for(const intent of Object.values(operations))saved.set("preference-ack:"+intent.operationId,{...intent});},createPreferenceIntents:(_owner:string,patch:Partial<UserSettings>,metadata?:PreferenceSyncMetadata)=>Object.fromEntries(Object.entries(patch).map(([field,value])=>[field,{operationId:webcrypto.randomUUID(),field,value,createdAt:Date.now(),baseValue:metadata?.baseSettings?.[field as keyof UserSettings]??metadata?.serverSettings?.[field as keyof UserSettings],baseRevision:metadata?.baseFieldRevisions?.[field]??metadata?.serverFieldRevisions?.[field]??0}])) as Record<string,PreferenceIntent>,cachedPreferences:()=>preferenceDraft?.settings||{privateSession:!options.recordListening},settingsFields,fullSettings,rebasePreferences,preferenceRevision,preferenceFieldRevisions,readPreferenceDraft:async(owner:string)=>{deviceReads.push({owner,key:"preference-draft"});return preferenceDraft;},writePreferenceDraft:async(_owner:string,settings:UserSettings,pending:boolean,pendingPatch:Partial<UserSettings>,metadata?:PreferenceSyncMetadata)=>{preferenceDraft={settings,pending,pendingPatch,savedAt:Date.now(),...metadata};},unacknowledgedPreferences},
-  "./favorites":{mergeFavoriteRevisions,createFavoriteIntent:(_owner:string,track:MusicTrack,liked:boolean,baseRevision:number)=>({track,liked,baseRevision,operationId:webcrypto.randomUUID(),createdAt:Date.now()}),readFavoriteDraft:async(owner:string)=>{deviceReads.push({owner,key:"favorite-draft"});},writeFavoriteDraft:async(_owner:string,liked:Iterable<string>,pending:Record<string,FavoriteIntent>,revisions?:Record<string,number>)=>{saved.set("favorite-draft",{likedIds:[...liked],pending:{...pending},revisions:{...revisions}});if(!Object.keys(pending).length)return;favoriteWrites.push({...pending});if(options.failFavoriteStorage)throw new UserFacingError({kind:"storage",title:"Favorites could not be saved",message:"Storage unavailable",action:"Check storage"});if(holdFavorites)await new Promise<void>(resolve=>favoriteStorageWaiters.push(resolve));},favoriteOverlay,mergeFavoriteIntents,acknowledgeFavorite,acknowledgeFavoriteDraft:async(_owner:string,operationId:string,confirmation?:FavoriteConfirmation)=>{favoriteAcks.push(operationId);saved.set("favorite-confirmation:"+operationId,confirmation);}},
+  "./favorites":{mergeFavoriteRevisions,createFavoriteIntent:(_owner:string,track:MusicTrack,liked:boolean,baseRevision:number)=>({track,liked,baseRevision,operationId:webcrypto.randomUUID(),createdAt:Date.now()}),readFavoriteDraft:async(owner:string)=>{deviceReads.push({owner,key:"favorite-draft"});return accountStorage.get(owner)?.get("favorite-draft");},writeFavoriteDraft:async(_owner:string,liked:Iterable<string>,pending:Record<string,FavoriteIntent>,revisions?:Record<string,number>)=>{saved.set("favorite-draft",{likedIds:[...liked],pending:{...pending},revisions:{...revisions}});if(!Object.keys(pending).length)return;favoriteWrites.push({...pending});if(options.failFavoriteStorage)throw new UserFacingError({kind:"storage",title:"Favorites could not be saved",message:"Storage unavailable",action:"Check storage"});if(holdFavorites)await new Promise<void>(resolve=>favoriteStorageWaiters.push(resolve));},favoriteOverlay,mergeFavoriteIntents,acknowledgeFavorite,acknowledgeFavoriteDraft:async(_owner:string,operationId:string,confirmation?:FavoriteConfirmation)=>{favoriteAcks.push(operationId);saved.set("favorite-confirmation:"+operationId,confirmation);}},
+  "./favoriteDelivery":{readFavoriteDeliveries:async(owner:string)=>Object.fromEntries([...(accountStorage.get(owner)||new Map())].filter(([name])=>String(name).startsWith("favorite-delivery:")).map(([name,intent])=>[String(name).slice("favorite-delivery:".length),intent])),writeFavoriteDelivery:async(owner:string,id:string,intent:FavoriteIntent)=>{accountStorage.get(owner)!.set("favorite-delivery:"+id,intent);},clearFavoriteDelivery:async(owner:string,id:string)=>{accountStorage.get(owner)!.delete("favorite-delivery:"+id);}},
   "./downloadEngine":{DurableDownloadManager:Manager},"./sharedFlight":{SharedFlight},
-  "../player/useLyrics":{prefetchLyrics:async(track:MusicTrack,signal:AbortSignal)=>{lyricPrefetches.push({track,signal});},prefetchPreferredReadings:async(track:MusicTrack,preferences:{japaneseReading?:boolean;lyricReading?:boolean},signal:AbortSignal,accountId?:string|null)=>{preferredWarmups.push({track,preferences:{...preferences},signal,accountId});lyricPrefetches.push({track,signal});}},"./partialPlayback":{revokePartialPlaybackUrl:(url:string)=>{if(new URL(url,location.href).pathname.startsWith("/_sakura/audio/"))revocations++;},partialPlaybackUrl:async(accountId:string,source:{track:MusicTrack},ensure:(offset:number,signal:AbortSignal)=>Promise<unknown>)=>{if(options.bridge===false)return;const registration={accountId,track:source.track,ensure};registrations.push(registration);return options.deferRegistration?new Promise<string|undefined>(resolve=>Object.assign(registration,{resolve})):"https://sakura.example/_sakura/audio/fixture";},revokePartialPlayback:()=>{revocations++;}},
+  "../player/offlineArtwork":{warmResourceArtwork:noop},
+  "../player/useLyrics":{prefetchLyrics:async(track:MusicTrack,signal:AbortSignal)=>{lyricPrefetches.push({track,signal});},prefetchPreferredReadings:async(track:MusicTrack,preferences:{japaneseReading?:boolean;lyricReading?:boolean},signal:AbortSignal,accountId?:string|null)=>{preferredWarmups.push({track,preferences:{...preferences},signal,accountId});lyricPrefetches.push({track,signal});if(options.readingWarmupWait)await options.readingWarmupWait;}},"./partialPlayback":{revokePartialPlaybackUrl:(url:string)=>{if(new URL(url,location.href).pathname.startsWith("/_sakura/audio/"))revocations++;},partialPlaybackUrl:async(accountId:string,source:{track:MusicTrack},ensure:(offset:number,signal:AbortSignal)=>Promise<unknown>)=>{if(options.bridge===false)return;const registration={accountId,track:source.track,ensure};registrations.push(registration);return options.deferRegistration?new Promise<string|undefined>(resolve=>Object.assign(registration,{resolve})):"https://sakura.example/_sakura/audio/fixture";},revokePartialPlayback:()=>{revocations++;}},
   "./listeningSync":{ListeningSync:class{constructor(_owner:string,_device:string,restore:(state:ListeningSession)=>void){restoreSession=restore;}start=asyncNoop;stop=noop;refresh=asyncNoop;flush=asyncNoop;change=noop;},deviceIdentity:()=>"fixture"},"./sessionState":{sessionState:()=>({})},
   "../audio/engine":{MediaAudioEngine:class{initialized=false;requiresVolumeGraph=false;setVolume(){}resume(){return Promise.resolve();}setMode(mode:string){soundModes.push(mode);this.initialized ||= mode!=="none";return Promise.resolve();}dispose(){}}},"../audio/presets":{audioTechnology},
   "./playbackSource":{readyPlaybackFor},"./seekPosition":{boundedSeekPosition},"./recordingJob":{waitForRecording:async(result:unknown)=>result},"./resources":{clearResources:noop,invalidateResources:(accountId:string,prefix="/api/v2/",dropData=false)=>invalidations.push({accountId,prefix,dropData})},"./listeningQueue":queue,
@@ -180,7 +182,8 @@ test("performance: byte progress and media clocks preserve core view and live ac
 });
 
 test("performance: passive synchronization keeps its fifteen-second reconciliation boundary",async()=>{
- const p=await player();try{
+ const p=await player({remoteSettings:{japaneseReading:false}});try{
+  await until(()=>p.value.settings.japaneseReading===false);
   const paths=["/api/v2/settings","/api/v2/library/state","/api/v2/taste"];
   const counts=()=>paths.map(path=>p.requests.filter(request=>request===path).length),initial=counts();
   p.remoteChoice({japaneseReading:true});assert.ok(await p.fireInterval(15000)>=1);assert.deepEqual(counts(),initial);
@@ -273,9 +276,10 @@ test("performance: optional device evidence and parked choices cannot gate usabl
 
 test("performance: remembered account data never publishes into a different verified account",async()=>{
  const next="90000000-0000-4000-8000-000000000002",reference=musicTrack({id:"deezer:55",title:"Remembered reference",artists:["Fixture"],reference:{provider:"deezer",id:"55"}});
- const p=await player({rememberedAccountId:accountId,verifiedAccountId:next,deferOptionalDeviceReads:true,deviceData:{
+ const p=await player({rememberedAccountId:accountId,verifiedAccountId:next,remoteSettings:{japaneseReading:false},deferOptionalDeviceReads:true,deviceData:{
   aliases:{"deezer::55":song(55).id},settings:{audioQuality:"data-saver",japaneseReading:true},liked:[song(6).id],
  },beforeBootstrap:async({deviceReads,getState})=>{await until(()=>deviceReads.some(read=>read.owner===accountId&&read.key==="settings"));assert.equal(getState().account,null);}});try{
+  await until(()=>p.preferenceDraft?.pending===false);
   assert.equal(p.value.account?.id,next);assert.equal(p.value.effectiveId(reference),reference.id);assert.equal(p.value.liked.has(song(6).id),false);
   assert.notEqual(p.value.settings.audioQuality,"data-saver");assert.notEqual(p.value.settings.japaneseReading,true);
   for(const read of p.optionalReadWaiters)read.resolve(read.owner===accountId&&read.key==="smart-parked-picks"?[{entryId:"foreign",priority:"manual",track:song(7)}]:undefined);
@@ -1136,6 +1140,90 @@ test("total favorite storage failure surfaces a notice and sends no undurable op
  }finally{p.close();}
 });
 
+test("later like gestures stay responsive while the local journal is still writing",async()=>{
+ const p=await player({deferFavoriteStorage:true});try{
+  const first=p.value.toggleLike(song());await tick();assert.equal(p.value.liked.has(song().id),true);
+  const second=p.value.toggleLike(song());await tick();assert.equal(p.value.liked.has(song().id),false);
+  assert.equal(p.favoriteRequests.length,0);assert.equal(p.favoriteWrites.length,2);
+  p.releaseFavoriteStorage();await Promise.all([first,second]);await until(()=>p.favoriteAcks.length===1);
+  assert.equal(p.favoriteRequests.length,1);assert.equal(p.favoriteRequests[0].liked,false);assert.equal(p.value.liked.has(song().id),false);
+ }finally{p.releaseFavoriteStorage();p.close();}
+});
+
+test("unlike then like responds immediately while the unlike receipt is stalled",async()=>{
+ let release:(()=>void)|undefined;
+ const p=await player({favoriteResponse:async change=>{if(!change.liked)await new Promise<void>(resolve=>release=resolve);return {...change,accepted:true,revision:Number((change as {baseRevision?:number}).baseRevision??0)+1};}});
+ try{
+  await p.value.toggleLike(song());assert.equal(p.value.liked.has(song().id),true);
+  const unlike=p.value.toggleLike(song());await until(()=>p.favoriteRequests.length===2);assert.equal(p.value.liked.has(song().id),false);
+  await p.value.toggleLike(song());assert.equal(p.value.liked.has(song().id),true);assert.equal(p.favoriteRequests.length,2);assert.equal(p.value.notice,null);
+  const latest=p.favoriteWrites.at(-1)?.[song().id];assert.equal(latest?.liked,true);
+  release!();await unlike;await until(()=>p.favoriteAcks.length===3);
+  assert.deepEqual(p.favoriteRequests.map(change=>change.liked),[true,false,true]);
+  assert.deepEqual(p.favoriteRequests.map(change=>(change as {baseRevision?:number}).baseRevision),[0,1,2]);
+  assert.equal(p.favoriteRequests[2].operationId,latest?.operationId);assert.equal(p.value.liked.has(song().id),true);
+ }finally{release?.();p.close();}
+});
+
+test("offline boot and repeated local library and preference changes stay quiet",async()=>{
+ const p=await player({offline:true});try{
+  assert.equal(p.value.booting,false);assert.equal(p.value.notice,null);
+  await p.value.toggleLike(song());await p.value.toggleLike(song());await p.value.toggleLike(song());
+  assert.equal(p.value.liked.has(song().id),true);assert.equal(p.favoriteRequests.length,0);
+  await p.value.updateSettings({theme:"dark",lyricReading:true});
+  assert.equal(p.value.settings.theme,"dark");assert.equal(p.preferenceDraft?.pendingPatch?.lyricReading,true);
+  assert.equal(p.settingsRequests.length,0);assert.equal(p.value.notice,null);
+  await p.connection(true);await until(()=>p.favoriteAcks.length===1);
+  assert.equal(p.favoriteRequests.length,1);assert.equal(p.favoriteRequests[0].liked,true);assert.equal(p.value.notice,null);
+ }finally{p.close();}
+});
+
+test("a lost committed unlike receipt is recovered before the user's newer re-like",async()=>{
+ let revision=0,liked=false,lost=false;const receipts=new Map<string,{recordingId:string;liked:boolean;operationId:string;accepted:boolean;revision:number}>();
+ const p=await player({favoriteResponse:change=>{
+  const prior=receipts.get(change.operationId);if(prior)return {...prior,liked,revision};
+  assert.equal((change as {baseRevision?:number}).baseRevision,revision);
+  liked=change.liked;const receipt={...change,accepted:true,revision:++revision};receipts.set(change.operationId,receipt);
+  if(!change.liked&&!lost){lost=true;throw new TypeError("Failed to fetch");}return receipt;
+ }});
+ try{
+  await p.value.toggleLike(song());await p.value.toggleLike(song());assert.equal(liked,false);assert.equal(p.value.notice,null);
+  const predecessor=p.favoriteRequests[1];assert.equal((p.saved.get("favorite-delivery:"+song().id) as FavoriteIntent).operationId,predecessor.operationId);
+  await p.value.toggleLike(song());assert.equal(p.value.liked.has(song().id),true);await until(()=>p.favoriteAcks.length===3);
+  assert.equal(p.favoriteRequests.length,4);assert.equal(p.favoriteRequests[2].operationId,predecessor.operationId);assert.equal(p.favoriteRequests[3].liked,true);assert.equal((p.favoriteRequests[3] as {baseRevision?:number}).baseRevision,2);
+  assert.equal(liked,true);assert.equal(p.value.liked.has(song().id),true);assert.equal(p.saved.has("favorite-delivery:"+song().id),false);assert.equal(p.value.notice,null);
+ }finally{p.close();}
+});
+
+test("reopening recovers a dispatched predecessor before syncing the saved newer favorite",async()=>{
+ const predecessor:FavoriteIntent={track:song(),liked:false,operationId:"lost-unlike",createdAt:10,baseRevision:1};
+ const latest:FavoriteIntent={track:song(),liked:true,operationId:"saved-relike",createdAt:11,baseRevision:1};
+ const p=await player({deviceData:{["favorite-delivery:"+song().id]:predecessor,"favorite-draft":{likedIds:[song().id],pending:{[song().id]:latest},savedAt:11,revisions:{[song().id]:1}}},favoriteResponse:change=>{
+  if(change.operationId===predecessor.operationId)return {...change,accepted:true,liked:false,revision:2};
+  assert.equal(change.operationId,latest.operationId);assert.equal((change as {baseRevision?:number}).baseRevision,2);return {...change,accepted:true,revision:3};
+ }});
+ try{await until(()=>p.favoriteAcks.length===2);assert.deepEqual(p.favoriteRequests.map(change=>change.operationId),[predecessor.operationId,latest.operationId]);assert.equal(p.value.liked.has(song().id),true);assert.equal(p.saved.has("favorite-delivery:"+song().id),false);assert.equal(p.value.notice,null);}finally{p.close();}
+});
+
+test("requested downloads prepare their lyrics and transliteration without waiting for playback",async()=>{
+ const p=await player({remoteSettings:{lyricReading:true,japaneseReading:true}});try{
+  await until(()=>p.preferenceDraft?.pending===false);
+  p.value.requestDownload(song(9));await until(()=>p.preferredWarmups.some(warm=>warm.track.id===song(9).id));
+  const warm=p.preferredWarmups.find(warm=>warm.track.id===song(9).id)!;
+  assert.equal(warm.accountId,accountId);assert.equal(warm.preferences.lyricReading,true);assert.equal(warm.signal.aborted,false);assert.equal(p.value.track,null);
+ }finally{p.close();}
+});
+
+test("large download batches prepare lyrics and transliteration with bounded background work",async()=>{
+ let release:()=>void=()=>{};const readingWarmupWait=new Promise<void>(resolve=>release=resolve);
+ const p=await player({readingWarmupWait});try{
+  for(let index=10;index<20;index++)p.value.requestDownload(song(index));
+  await tick();await tick();assert.equal(p.preferredWarmups.length,2);
+  release();await until(()=>p.preferredWarmups.length===10);
+  assert.equal(new Set(p.preferredWarmups.map(warm=>warm.track.id)).size,10);assert.equal(p.value.track,null);
+ }finally{release();p.close();}
+});
+
 test("a duplicate receipt adopts the newer remote unlike without resurrecting the song",async()=>{
  const p=await player({favoriteReceipt:{liked:false,accepted:true}});try{
   await p.value.toggleLike(song());assert.equal(p.favoriteRequests.length,1);assert.equal(p.favoriteAcks.length,1);assert.equal(p.value.liked.has(song().id),false);
@@ -1144,7 +1232,7 @@ test("a duplicate receipt adopts the newer remote unlike without resurrecting th
 
 test("an unrelated favorite receipt cannot acknowledge a pending local choice",async()=>{
  const p=await player({favoriteReceipt:{operationId:"another-operation",accepted:true}});try{
-  await p.value.toggleLike(song());assert.equal(p.favoriteAcks.length,0);assert.equal(p.value.liked.has(song().id),true);assert.ok(p.value.notice);
+  await p.value.toggleLike(song());assert.equal(p.favoriteAcks.length,0);assert.equal(p.value.liked.has(song().id),true);assert.equal(p.value.notice,null);
  }finally{p.close();}
 });
 
@@ -1164,7 +1252,7 @@ for(const [label,response] of [
  let healthy=false;
  const p=await player({favoriteResponse:change=>healthy?{...change,accepted:true,revision:1}:response(change)});
  try{
-  await p.value.toggleLike(song());assert.equal(p.favoriteRequests.length,1);assert.equal(p.favoriteAcks.length,0);assert.equal(p.value.liked.has(song().id),true);assert.ok(p.value.notice);
+  await p.value.toggleLike(song());assert.equal(p.favoriteRequests.length,1);assert.equal(p.favoriteAcks.length,0);assert.equal(p.value.liked.has(song().id),true);assert.equal(p.value.notice,null);
   const original=p.favoriteRequests[0],durable=p.favoriteWrites.at(-1)?.[song().id];assert.equal(durable?.operationId,original.operationId);assert.equal(durable?.liked,true);
   healthy=true;await p.connection(true);await until(()=>p.favoriteAcks.length===1);
   assert.equal(p.favoriteRequests.length,2);assert.deepEqual(p.favoriteRequests[1],original);assert.deepEqual(p.favoriteAcks,[original.operationId]);assert.equal(p.value.liked.has(song().id),true);
@@ -1180,10 +1268,10 @@ for(const [label,response]of [
  ["mismatched choice",{settings:{discovery:.2,revision:1,fieldRevisions:{discovery:1}}}],
 ]as const)test(`a ${label} 200 settings response retains the exact durable operation until a valid retry`,async()=>{
  const p=await player({deferSettingsPatch:true});try{
-  const change=p.value.updateSettings({discovery:.66}),rejected=assert.rejects(change,(error:unknown)=>error instanceof UserFacingError&&error.issue.kind==="connection");
+  await p.value.updateSettings({discovery:.66});assert.equal(p.settingsRequests.length,0);
   await new Promise(resolve=>setTimeout(resolve,210));await until(()=>p.settingsRequests.length===1);
   const operation=p.preferenceDraft?.pendingOperations?.discovery;assert.ok(operation);
-  p.settingsRequests[0].resolve(response);await rejected;
+  p.settingsRequests[0].resolve(response);await tick();await tick();assert.equal(p.value.notice,null);
   assert.equal(p.preferenceDraft?.pending,true);assert.equal(p.preferenceDraft?.pendingPatch?.discovery,.66);assert.equal(p.preferenceDraft?.pendingOperations?.discovery.operationId,operation.operationId);assert.equal(p.saved.has("preference-ack:"+operation.operationId),false);assert.equal(p.value.settings.discovery,.66);
   await p.connection(true);await until(()=>p.settingsRequests.length===2);assert.equal(p.settingsRequests[1].body.discovery,.66);assert.equal(p.preferenceDraft?.pendingOperations?.discovery.operationId,operation.operationId);
   p.resolveSettings(1);await until(()=>p.preferenceDraft?.pending===false);assert.equal(p.saved.has("preference-ack:"+operation.operationId),true);assert.equal(p.value.settings.discovery,.66);
