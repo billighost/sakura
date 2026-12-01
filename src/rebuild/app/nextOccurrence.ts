@@ -29,7 +29,7 @@ export class NextOccurrencePlanner {
       // contextual shuffle; repeat-all follows its anchored manual cycle.
       this.entryId = (repeat === "all"
         ? nextUserRepeat(queue, currentEntryId, anchor, eligible)
-        : nextUpcoming(queue, currentEntryId, shuffle, random))?.entryId;
+        : nextUpcoming(queue, currentEntryId, shuffle, random, eligible))?.entryId;
     }
     return this.entryId ? queue.find(entry => entry.entryId === this.entryId) : undefined;
   }

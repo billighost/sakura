@@ -34,7 +34,7 @@ test("output-device changes leave native media untouched and respect pause, endi
  try{devices.dispatchEvent(new Event("devicechange"));await Promise.resolve();assert.equal(resumes,0);assert.equal(media.src,"https://audio.example/unchanged");media.paused=true;devices.dispatchEvent(new Event("devicechange"));assert.equal(resumes,0);media.paused=false;media.ended=true;devices.dispatchEvent(new Event("devicechange"));assert.equal(resumes,0);media.ended=false;engine.dispose();devices.dispatchEvent(new Event("devicechange"));assert.equal(resumes,0);}finally{engine.dispose();if(descriptor)Object.defineProperty(globalThis,"navigator",descriptor);else Reflect.deleteProperty(globalThis,"navigator");}
 });
 
-function outputFixture() {
+function outputFixture(onBackgroundInterruption?: () => void) {
   const navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator"), devices = new EventTarget();
   Object.defineProperty(globalThis, "navigator", { value: { mediaDevices: devices, userAgent: "iPhone", platform: "iPhone", maxTouchPoints: 5 }, configurable: true });
   class Media extends EventTarget { volume = 1; muted = false; paused = false; ended = false; src = "https://audio.example/song"; currentTime = 31.25; playbackRate = 1; }
@@ -44,13 +44,34 @@ function outputFixture() {
     async resume() { this.resumes++; await this.resumeGates.shift(); this.state = "running"; this.dispatchEvent(new Event("statechange")); }
     async close() { this.state = "closed"; }
   }
-  const media = new Media(), context = new Context(), engine = new MediaAudioEngine(media as unknown as HTMLMediaElement);
+  const media = new Media(), context = new Context(), engine = new MediaAudioEngine(media as unknown as HTMLMediaElement, {onBackgroundInterruption});
   const internals = engine as unknown as { context: AudioContext; recover: () => void };
   internals.context = context as unknown as AudioContext; context.addEventListener("statechange", internals.recover);
   return { media, context, engine, change: () => devices.dispatchEvent(new Event("devicechange")),
     dispose() { engine.dispose(); if (navigatorDescriptor) Object.defineProperty(globalThis, "navigator", navigatorDescriptor); else Reflect.deleteProperty(globalThis, "navigator"); } };
 }
 async function drainAudioEvents() { for (let i = 0; i < 8; i++) await Promise.resolve(); }
+
+test("an interrupted hidden graph requests native output only during active playback", () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const page = Object.assign(new EventTarget(), {visibilityState:"hidden"});
+  Object.defineProperty(globalThis, "document", {value:page,configurable:true});
+  let fallback = 0;
+  const fixture = outputFixture(() => { fallback++; });
+  try {
+    fixture.media.paused = true;
+    fixture.context.state = "interrupted";
+    fixture.context.dispatchEvent(new Event("statechange"));
+    assert.equal(fallback, 0);
+    fixture.media.paused = false;
+    page.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(fallback, 1);
+    assert.equal(fixture.context.resumes, 0);
+  } finally {
+    fixture.dispose();
+    if(descriptor)Object.defineProperty(globalThis,"document",descriptor);else Reflect.deleteProperty(globalThis,"document");
+  }
+});
 
 test("a running output route resets once per device burst without changing media clock or source", async () => {
   const fixture = outputFixture(); let release!: () => void; fixture.context.suspendGate = new Promise(resolve => { release = resolve; });

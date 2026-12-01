@@ -9,7 +9,7 @@ import ts from "typescript";
 const accountId="90000000-0000-4000-8000-000000000001",recordingId="80000000-0000-4000-8000-000000000001",assetId="81000000-0000-4000-8000-000000000001",token="82000000-0000-4000-8000-000000000001";
 const source=readFileSync(new URL("../public/sw.js",import.meta.url),"utf8");
 async function hash(bytes:Uint8Array){return Buffer.from(await webcrypto.subtle.digest("SHA-256",bytes)).toString("hex");}
-async function fixture(options:{ready?:boolean;manager?:boolean;managerStatus?:string;audioStart?:number;legacy?:boolean}={}){
+async function fixture(options:{ready?:boolean;manager?:boolean;managerStatus?:string;hidden?:boolean;audioStart?:number;legacy?:boolean}={}){
  const bytes=Uint8Array.from({length:590001},(_,index)=>(index*17+index%29)%256),sha256=await hash(bytes),entries=new Map<string,unknown>(),network:Array<{start:number;end:number}>=[],joined:number[]=[];
  const prefix=`account:${accountId}:`,fingerprint={assetId,sizeBytes:bytes.length,sha256};
  const bridge={accountId,recordingId,...fingerprint,fallbackUrl:`/api/v2/recordings/${recordingId}/audio?assetId=${assetId}`,mimeType:"audio/mpeg",...options.legacy||options.audioStart===undefined?{}:{nativeOpening:true}};
@@ -20,7 +20,7 @@ async function fixture(options:{ready?:boolean;manager?:boolean;managerStatus?:s
  async function saveOpening(offset:number){const data=bytes.slice(offset,Math.min(offset+32768,openingEnd));entries.set(prefix+"chunk-opening:"+recordingId+":"+offset,{offset,blob:new Blob([data],{type:"audio/mpeg"}),sha256:await hash(data)});}
  await save(0);
  if(options.ready)entries.set(prefix+"audio:"+recordingId,{track:{id:recordingId},blob:new Blob([bytes],{type:"audio/mpeg"}),sizeBytes:bytes.length,sha256});
-  const client={postMessage(data:{type:string;offset:number;opening?:boolean},ports:MessagePort[]){if(data.type!=="sakura-audio-chunk")return;void(async()=>{if(options.manager){joined.push(data.offset);if(options.audioStart&&data.opening&&data.offset>=options.audioStart&&data.offset<openingEnd&&(data.offset-options.audioStart)%32768===0)await saveOpening(data.offset);else await save(Math.floor(data.offset/262144)*262144);ports[0].postMessage({status:"ready"});}else ports[0].postMessage({status:options.managerStatus||"unavailable"});ports[0].close();})();}};
+  const client={visibilityState:options.hidden?"hidden":"visible",postMessage(data:{type:string;offset:number;opening?:boolean},ports:MessagePort[]){if(data.type!=="sakura-audio-chunk")return;void(async()=>{if(options.manager){joined.push(data.offset);if(options.audioStart&&data.opening&&data.offset>=options.audioStart&&data.offset<openingEnd&&(data.offset-options.audioStart)%32768===0)await saveOpening(data.offset);else await save(Math.floor(data.offset/262144)*262144);ports[0].postMessage({status:"ready"});}else ports[0].postMessage({status:options.managerStatus||"unavailable"});ports[0].close();})();}};
  const handlers=new Map<string,(event:unknown)=>void>();
  const context=vm.createContext({self:{location:{origin:"https://sakura.example"},clients:{get:async()=>client},addEventListener(name:string,handler:(event:unknown)=>void){handlers.set(name,handler);},skipWaiting(){},},indexedDB:{},crypto:webcrypto,Blob,Uint8Array,Response,Request,Headers,ReadableStream,AbortController,DOMException,MessageChannel,setTimeout,clearTimeout,URL,
   async fetch(_url:URL,init:RequestInit){const range=/^bytes=(\d+)-(\d+)$/.exec(new Headers(init.headers).get("Range")||"")!;const start=Number(range[1]),end=Number(range[2]);network.push({start,end});return new Response(bytes.slice(start,end+1),{status:206,headers:{"Content-Type":"audio/mpeg","Content-Range":`bytes ${start}-${end}/${bytes.length}`}});},
@@ -45,6 +45,14 @@ test("progressive audio serves persisted prefix and fetches only missing aligned
 test("progressive playback joins manager chunk flights rather than creating duplicate fetches",async()=>{
  const f=await fixture({manager:true}),response=await f.serve();
  assert.equal(response.status,200);assert.deepEqual(new Uint8Array(await response.arrayBuffer()),f.bytes);assert.deepEqual(f.joined,[262144,524288]);assert.deepEqual(f.network,[]);
+});
+
+test("a hidden client's saved prefix and exact remote bytes play without messaging the page",async()=>{
+ const f=await fixture({manager:true,hidden:true}),response=await f.serve("bytes=200000-300000");
+ assert.equal(response.status,206);
+ assert.deepEqual(new Uint8Array(await response.arrayBuffer()),f.bytes.slice(200000,300001));
+ assert.deepEqual(f.joined,[]);
+ assert.deepEqual(f.network,[{start:262144,end:524287}]);
 });
 
 test("a validated MP3 view streams four sparse audio fragments before its enclosing artwork chunk",async()=>{

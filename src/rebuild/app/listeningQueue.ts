@@ -40,8 +40,8 @@ export function clearUpcoming(entries: readonly QueueEntry[], currentId: string 
   return entries.slice(0, entries.findIndex(entry => entry.entryId === currentId) + 1);
 }
 
-export function nextUpcoming(entries: readonly QueueEntry[], currentId: string | null, shuffle: boolean, random = Math.random): QueueEntry | undefined {
-  const upcoming = upcomingQueue(entries, currentId);
+export function nextUpcoming(entries: readonly QueueEntry[], currentId: string | null, shuffle: boolean, random = Math.random, eligible: (entry: QueueEntry) => boolean = () => true): QueueEntry | undefined {
+  const upcoming = upcomingQueue(entries, currentId).filter(eligible);
   const manual = upcoming.find(entry => entry.priority === "manual");
   if (manual) return manual;
   if (!upcoming.length) return undefined;

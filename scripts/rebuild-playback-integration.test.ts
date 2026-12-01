@@ -43,7 +43,7 @@ function song(index=1):MusicTrack{
 }
 
 /** Runs the real provider with deterministic media, storage and React host adapters. */
-async function player(options:{verifiedAccountId?:string;rememberedAccountId?:string;deviceData?:Record<string,unknown>;deferOptionalDeviceReads?:boolean;beforeBootstrap?:(state:{getState:()=>MusicState;deviceReads:Array<{owner:string;key:string}>})=>Promise<void>;deferSpeculative?:boolean;connection?:{saveData?:boolean;effectiveType?:string};random?:()=>number;deferInitialTaste?:boolean;startupPromiseFailure?:boolean;rejectFallbackOnce?:boolean;startupRace?:boolean;deferFirstChunk?:boolean;rejectPlay?:boolean;deferRegistration?:boolean;failFallbackBeforeMetadata?:boolean;bridge?:boolean;deferResolve?:boolean;offline?:boolean;deferMetadata?:boolean;deferSmartQueue?:boolean;smartTracks?:MusicTrack[];recordListening?:boolean;clock?:boolean;remoteSettings?:Record<string,unknown>;preferenceDraft?:PreferenceDraft;deferSettingsPatch?:boolean;deferHistoryClear?:boolean;deferFavoriteStorage?:boolean;failFavoriteStorage?:boolean;favoriteReceipt?:{liked?:boolean;operationId?:string;accepted?:boolean};favoriteResponse?:(change:{recordingId:string;liked:boolean;operationId:string})=>unknown;autoplay?:boolean}={}){
+async function player(options:{verifiedAccountId?:string;rememberedAccountId?:string;deviceData?:Record<string,unknown>;deferOptionalDeviceReads?:boolean;beforeBootstrap?:(state:{getState:()=>MusicState;deviceReads:Array<{owner:string;key:string}>})=>Promise<void>;deferSpeculative?:boolean;connection?:{saveData?:boolean;effectiveType?:string};random?:()=>number;deferInitialTaste?:boolean;startupPromiseFailure?:boolean;rejectFallbackOnce?:boolean;startupRace?:boolean;deferFirstChunk?:boolean;rejectPlay?:boolean;deferRegistration?:boolean;failFallbackBeforeMetadata?:boolean;bridge?:boolean;deferResolve?:boolean;offline?:boolean;deferMetadata?:boolean;deferSmartQueue?:boolean;smartTracks?:MusicTrack[];recordListening?:boolean;clock?:boolean;remoteSettings?:Record<string,unknown>;preferenceDraft?:PreferenceDraft;deferSettingsPatch?:boolean;deferHistoryClear?:boolean;deferFavoriteStorage?:boolean;failFavoriteStorage?:boolean;favoriteReceipt?:{liked?:boolean;operationId?:string;accepted?:boolean};favoriteResponse?:(change:{recordingId:string;liked:boolean;operationId:string})=>unknown;autoplay?:boolean;unsupportedMediaAction?:string}={}){
  let holdTaste=options.deferInitialTaste===true;const tasteRequests:Array<(response:unknown)=>void>=[];
  let remoteTaste:Record<string,unknown>={feedback:[],tasteEvidence:[],historyClearedAt:null};const historyClears:Array<{accountId:string;period:string;cutoff:number}>=[],historyClearResolvers:Array<()=>void>=[];
  let remoteSettings:Record<string,unknown>={privateSession:!options.recordListening,revision:0,...options.remoteSettings},preferenceDraft=options.preferenceDraft;
@@ -70,7 +70,7 @@ async function player(options:{verifiedAccountId?:string;rememberedAccountId?:st
  let providerCalls=0;
  let media:FixtureAudio|undefined,revocations=0,closed=false,renderQueued=false,stateSlot=0,refSlot=0,effectSlot=0,profileId=options.verifiedAccountId||accountId,loggedOut=false,value:MusicState;
  const mediaActions=new Map<string,()=>void>();
- const navigator={onLine:!options.offline,connection:options.connection,mediaSession:{metadata:null,playbackState:"none",setActionHandler(name:string,action:()=>void){mediaActions.set(name,action);}}};
+ const navigator={onLine:!options.offline,connection:options.connection,mediaSession:{metadata:null,playbackState:"none",setActionHandler(name:string,action:(()=>void)|null){if(name===options.unsupportedMediaAction)throw new Error("Unsupported action");if(action)mediaActions.set(name,action);else mediaActions.delete(name);}}};
  const location={origin:"https://sakura.example",href:"https://sakura.example/library",pathname:"/library"};
  const noop=()=>{},asyncNoop=async()=>{},exports:Record<string,unknown>={};
  const events=(handlers:Map<string,Set<()=>void>>)=>({addEventListener(name:string,listener:()=>void){const group=handlers.get(name)||new Set();group.add(listener);handlers.set(name,group);},removeEventListener(name:string,listener:()=>void){handlers.get(name)?.delete(listener);}});
@@ -79,19 +79,19 @@ async function player(options:{verifiedAccountId?:string;rememberedAccountId?:st
  const mediaHistory:FixtureAudio[]=[];
  function captureMedia(audio:FixtureAudio){media=audio;mediaHistory.push(audio);}
  class FixtureAudio {
-  private address="";preload="";volume=.8;muted=false;seeking=false;paused=true;currentTime=0;duration=Number.NaN;playbackRate=1;defaultPlaybackRate=1;preservesPitch=true;rejectNextPlay=false;error:{code:number}|null=null;
+  private address="";preload="";volume=.8;muted=false;seeking=false;paused=true;ended=false;currentTime=0;duration=Number.NaN;playbackRate=1;defaultPlaybackRate=1;preservesPitch=true;rejectNextPlay=false;error:{code:number}|null=null;
   fallbackRejected=false;loads:string[]=[];listeners=new Map<string,Set<{listener:()=>void;once:boolean}>>();
   constructor(){captureMedia(this);}
   get src(){return this.address;}set src(address:string){this.address=address?new URL(address,location.href).href:"";}
   addEventListener(name:string,listener:()=>void,options?:{once?:boolean}){const group=this.listeners.get(name)||new Set();group.add({listener,once:!!options?.once});this.listeners.set(name,group);}
   removeEventListener(name:string,listener:()=>void){for(const item of this.listeners.get(name)||[])if(item.listener===listener)this.listeners.get(name)?.delete(item);}
-  emit(name:string){for(const item of [...this.listeners.get(name)||[]]){if(item.once)this.listeners.get(name)?.delete(item);item.listener();}}
+  emit(name:string){if(name==="ended"){this.paused=true;this.ended=true;}for(const item of [...this.listeners.get(name)||[]]){if(item.once)this.listeners.get(name)?.delete(item);item.listener();}}
   pause(){if(!this.paused)queueMicrotask(()=>this.emit("pause"));this.paused=true;}
   removeAttribute(name:string){if(name==="src")this.src="";}
   metadata(){this.duration=180;this.emit("loadedmetadata");}
-  load(){this.loads.push(this.src);this.error=null;this.currentTime=0;this.duration=Number.NaN;const address=this.src;if(!address||options.deferMetadata||options.failFallbackBeforeMetadata&&address.includes("/api/v2/recordings/"))return;queueMicrotask(()=>{if(this.src===address)this.metadata();});}
+  load(){this.loads.push(this.src);this.error=null;this.ended=false;this.currentTime=0;this.duration=Number.NaN;const address=this.src;if(!address||options.deferMetadata||options.failFallbackBeforeMetadata&&address.includes("/api/v2/recordings/"))return;queueMicrotask(()=>{if(this.src===address)this.metadata();});}
   networkFailure(code=2){this.error={code};this.emit("error");}
-  async play(){if(options.rejectFallbackOnce&&!this.fallbackRejected&&this.src.includes("/api/v2/recordings/")){this.fallbackRejected=true;throw new DOMException("The fallback connection briefly stopped","NetworkError");}if(options.startupPromiseFailure&&this.src.includes("/_sakura/audio/")){this.error={code:4};throw new DOMException("The initial transport stopped","NotSupportedError");}if(options.startupRace&&this.src.includes("/_sakura/audio/")){this.networkFailure(4);throw new DOMException("The initial transport stopped","NotSupportedError");}if(this.rejectNextPlay){this.rejectNextPlay=false;throw new Error("The generated media source cannot resume.");}if(options.rejectPlay||options.failFallbackBeforeMetadata&&this.src.includes("/api/v2/recordings/"))throw new Error("The generated media source cannot start.");if(options.startupRace)await tick();this.paused=false;this.emit("playing");}
+  async play(){if(options.rejectFallbackOnce&&!this.fallbackRejected&&this.src.includes("/api/v2/recordings/")){this.fallbackRejected=true;throw new DOMException("The fallback connection briefly stopped","NetworkError");}if(options.startupPromiseFailure&&this.src.includes("/_sakura/audio/")){this.error={code:4};throw new DOMException("The initial transport stopped","NotSupportedError");}if(options.startupRace&&this.src.includes("/_sakura/audio/")){this.networkFailure(4);throw new DOMException("The initial transport stopped","NotSupportedError");}if(this.rejectNextPlay){this.rejectNextPlay=false;throw new Error("The generated media source cannot resume.");}if(options.rejectPlay||options.failFallbackBeforeMetadata&&this.src.includes("/api/v2/recordings/"))throw new Error("The generated media source cannot start.");if(options.startupRace)await tick();this.ended=false;this.paused=false;this.emit("playing");}
  }
  class Manager {
   constructor(private options:{accountId:string;onChange:(value:unknown)=>void;resolve:(track:MusicTrack,signal:AbortSignal,options?:{refresh?:boolean})=>Promise<{url:string}>}){downloadResolvers.push(options.resolve);managers.push(this);}
@@ -705,11 +705,11 @@ test("a source that cannot start relinquishes automatic transfer work",async()=>
 });
 
 test("pausing during bridge registration revokes the pending grant without starting transfers",async()=>{
- const p=await player({deferRegistration:true});try{const before=p.revocations;p.value.play(song());await until(()=>p.registrationPending);p.value.pause();assert.ok(p.revocations>=before+1);p.register("https://sakura.example/_sakura/audio/old");await tick();assert.equal(p.value.status,"paused");assert.equal(p.media.src,"");assert.deepEqual(p.enqueues,[]);}finally{p.close();}
+ const p=await player({deferRegistration:true});try{const before=p.revocations;p.value.play(song());await until(()=>p.registrationPending);p.value.pause();p.register("https://sakura.example/_sakura/audio/old");await tick();assert.equal(p.revocations,before+1);assert.equal(p.value.status,"paused");assert.equal(p.media.src,"");assert.deepEqual(p.enqueues,[]);}finally{p.close();}
 });
 
 test("progressive pause and resume keep the saved position and do not fetch another recording",async()=>{
- const p=await player();try{const track=song();p.value.play(track);await until(()=>p.value.status==="playing");p.media.currentTime=34.5;p.value.pause();assert.equal(p.media.src,"");assert.equal(p.value.positionMs,34500);p.value.togglePlay();await until(()=>p.value.status==="playing");await tick();assert.equal(p.media.currentTime,34.5);assert.ok(p.enqueues.every(entry=>entry.id===track.id));assert.equal(p.requests.filter(path=>path.includes("recordings/resolve")).length,0);}finally{p.close();}
+ const p=await player();try{const track=song();p.value.play(track);await until(()=>p.value.status==="playing");p.media.currentTime=34.5;const address=p.media.src,loads=p.media.loads.length;p.value.pause();assert.equal(p.media.src,address);assert.equal(p.value.positionMs,34500);p.value.togglePlay();assert.equal(p.media.loads.length,loads);await until(()=>p.value.status==="playing");await tick();assert.equal(p.media.currentTime,34.5);assert.ok(p.enqueues.every(entry=>entry.id===track.id));assert.equal(p.requests.filter(path=>path.includes("recordings/resolve")).length,0);}finally{p.close();}
 });
 
 test("fallback failure before metadata preserves the position for another play attempt",async()=>{
@@ -1359,5 +1359,81 @@ test("choosing none during source lookup attaches the result to the fresh native
   p.resolve(0);await opening;await until(()=>p.value.status==="playing");
   assert.ok(p.media.src);assert.equal(p.media.paused,false);assert.equal(routed.src,"");assert.equal(routed.paused,true);
   assert.equal(p.mediaHistory.length,2);assert.equal(p.value.track?.id,track.id);assert.equal(p.media.playbackRate,1);
+ }finally{p.close();}
+});
+
+test("system pause and play reuse the progressive source while hidden, including future ranges",async()=>{
+ const p=await player({unsupportedMediaAction:"nexttrack"});try{
+  p.value.play(song());await until(()=>p.value.status==="playing");
+  const play=p.mediaActions.get("play")!,pause=p.mediaActions.get("pause")!;
+  assert.ok(p.mediaActions.has("previoustrack"),"One unavailable OS action must not prevent registration of the next");
+  const native=p.media,address=native.src,loads=native.loads.length,revocations=p.revocations;
+  await p.visibility(true);native.currentTime=52;
+  pause();await until(()=>p.value.status==="paused");
+  assert.equal(p.navigator.mediaSession.playbackState,"paused");
+  play();await until(()=>p.value.status==="playing");
+  assert.equal(p.navigator.mediaSession.playbackState,"playing");
+  assert.equal(native.currentTime,52);assert.equal(native.src,address);assert.equal(native.loads.length,loads);
+  assert.equal(p.revocations,revocations);assert.equal(p.registrations.length,1);
+  assert.equal(p.mediaActions.get("play"),play);
+  await p.registrations[0].ensure(524288,new AbortController().signal);
+  assert.equal(p.ensured.at(-1)?.offset,524288);
+ }finally{p.close();}
+});
+
+test("a resolved unsaved next song starts in the same background ended callback",async()=>{
+ const p=await player({deferResolve:true,remoteSettings:{audioQuality:"data-saver"}});try{
+  const first=song(1),next={...song(2),readyPlayback:undefined};
+  p.value.play(first,[first,next]);await until(()=>p.value.status==="playing"&&p.resolvers.length===1);
+  p.resolve(0,song(2));await tick();await p.visibility(true);
+  const a=p.media;
+  // Browsers can deliver a native pause event just before the ended event.
+  a.ended=true;a.paused=true;a.emit("pause");a.emit("ended");
+  assert.equal(a.src,song(2).readyPlayback!.url);assert.equal(a.paused,false);
+  await until(()=>p.value.track?.id===next.id&&p.value.status==="playing");
+  assert.equal(p.registrations.length,1);assert.equal(p.speculative.length,0);
+ }finally{p.close();}
+});
+
+test("offline continuation passes an unavailable manual pick and plays a fully cached song",async()=>{
+ const p=await player({offline:true,bridge:false});try{
+  const blob=new Blob(["verified offline continuation"],{type:"audio/mpeg"});
+  for(const [index,requested]of [[1,true],[3,false]] as const){
+   const track=song(index);p.saved.set("audio:"+track.id,{track,blob,sha256:"a".repeat(64),sizeBytes:blob.size,savedAt:Date.now(),requested});
+  }
+  p.value.play(song(1),[song(1),song(3)]);
+  p.value.addQueue(song(2));
+  await until(()=>p.value.status==="playing");
+  const manual=p.value.queue.find(entry=>entry.track.id===song(2).id);
+  await p.visibility(true);p.media.emit("ended");
+  await until(()=>p.value.track?.id===song(3).id&&p.value.status==="playing");
+  assert.equal(p.value.queue.find(entry=>entry.entryId===manual?.entryId)?.priority,"manual");
+  assert.ok(p.media.src.startsWith("blob:"));
+  assert.equal(p.requests.some(path=>path.includes("recordings/resolve")),false);
+ }finally{p.close();}
+});
+
+test("a blocked background play keeps its loaded occurrence available for the next system Play",async()=>{
+ const p=await player({bridge:false});try{
+  const first=song(1),next=song(2);p.value.play(first,[first,next]);await until(()=>p.value.status==="playing");await p.visibility(true);
+  const audio=p.media,nativePlay=audio.play.bind(audio);
+  audio.play=async()=>{audio.play=nativePlay;throw new DOMException("Media activation required","NotAllowedError");};
+  audio.emit("ended");await until(()=>p.value.track?.id===next.id&&p.value.status==="paused");
+  const address=audio.src,loads=audio.loads.length;
+  p.mediaActions.get("play")!();await until(()=>p.value.status==="playing");
+  assert.equal(audio.src,address);assert.equal(audio.loads.length,loads);
+ }finally{p.close();}
+});
+
+test("an offline stall advances to a saved song without retrying the network",async()=>{
+ const p=await player({bridge:false});try{
+  const first=song(1),next=song(2),blob=new Blob(["saved after the connection dropped"],{type:"audio/mpeg"});
+  p.saved.set("audio:"+next.id,{track:next,blob,sha256:"a".repeat(64),sizeBytes:blob.size,savedAt:Date.now(),requested:true});
+  p.value.play(first,[first,next]);await until(()=>p.value.status==="playing"&&p.objectUrls.length>0);
+  await p.visibility(true);await p.connection(false);
+  p.media.networkFailure();
+  assert.ok(p.media.src.startsWith("blob:"),"The cached destination starts in the same background event");
+  await until(()=>p.value.track?.id===next.id&&p.value.status==="playing");
+  assert.equal(p.requests.some(path=>path.includes("recordings/resolve")),false);
  }finally{p.close();}
 });

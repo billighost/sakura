@@ -96,8 +96,8 @@ async function localAudioChunk(capability,offset,size,opening=false){
  if(opening){const bytes=await verifiedAudioChunk(prefix,offset,Math.min(size,OPENING_AUDIO_BYTES));if(bytes&&typeof record.mimeType==="string"&&record.mimeType.startsWith("audio/"))return {bytes,mimeType:record.mimeType};}
  if(opening&&covering){const base=Math.floor(offset/262144)*262144,length=Math.min(262144,capability.sizeBytes-base),expected=Math.min(size,OPENING_AUDIO_BYTES);if(offset+expected<=base+length){const bytes=await verifiedAudioChunk(covering,base,length);if(bytes&&typeof record.mimeType==="string"&&record.mimeType.startsWith("audio/"))return {bytes:bytes.slice(offset-base),mimeType:record.mimeType};}}
 }
-async function askClientForChunk(capability,token,offset,signal,opening=false){
- signal.throwIfAborted();const client=await self.clients.get(capability.clientId);signal.throwIfAborted();if(!client)return "unavailable";
+async function askClientForChunk(client,token,offset,signal,opening=false){
+ signal.throwIfAborted();if(!client)return "unavailable";
  return new Promise((resolve,reject)=>{
   const channel=new MessageChannel(),requestId=crypto.randomUUID();let timer;
   const clean=()=>{clearTimeout(timer);signal.removeEventListener("abort",abort);channel.port1.close();};
@@ -120,14 +120,19 @@ async function remoteAudioChunk(capability,offset,size,signal){
 }
 async function loadAudioChunk(capability,token,offset,size,signal,opening=false){
  signal.throwIfAborted();const local=await localAudioChunk(capability,offset,size,opening).catch(()=>undefined);if(local)return local;
- const result=await askClientForChunk(capability,token,offset,signal,opening);
+ const client=await self.clients.get(capability.clientId);
+ const remote=()=>remoteAudioChunk(capability,offset,opening?Math.min(size,OPENING_AUDIO_BYTES):size,signal);
+ // Locked screens can freeze the owning page between media requests.
+ // Fetch the same verified asset directly when the page is in the background.
+ if(client?.visibilityState==="hidden")return remote();
+ const result=await askClientForChunk(client,token,offset,signal,opening);
  if(result==="ready"){const saved=await localAudioChunk(capability,offset,size,opening).catch(()=>undefined);if(saved)return saved;throw new Error("The saved audio range did not match this recording.");}
  if(result==="invalid")throw new Error("The audio range did not match this verified recording.");
  const completed=await localAudioChunk(capability,offset,size,opening).catch(()=>undefined);if(completed)return completed;
  // `failed` is retained as a transient result for compatibility with an older
  // page bundle during a rolling service-worker update. The gateway is scoped to
  // this exact recording and asset and validates every returned byte interval.
- return remoteAudioChunk(capability,offset,opening?Math.min(size,OPENING_AUDIO_BYTES):size,signal);
+ return remote();
 }
 async function serveDeviceAudio(request,clientId,token){
  const epoch=audioClientEpochs.get(clientId)||0;
@@ -155,6 +160,12 @@ async function serveDeviceAudio(request,clientId,token){
   const firstOpening=fragments||!audioStart&&range.start<OPENING_AUDIO_BYTES&&preparedOffset===0,firstSize=fragments?Math.min(OPENING_AUDIO_BYTES,position<openingEnd?openingEnd-preparedOffset:capability.sizeBytes-preparedOffset):262144;
   let prepared=await loadAudioChunk(capability,token,preparedOffset,Math.min(firstSize,capability.sizeBytes-preparedOffset),controller.signal,firstOpening);
   headers.set("Content-Type",prepared.mimeType||capability.mimeType||"audio/mpeg");
+  const rangeEnd=range.end+audioStart+1;
+  // Native media probes that fit in the first chunk get an exact, bounded body.
+  if(rangeEnd<=preparedOffset+prepared.bytes.byteLength){
+   cleanup();
+   return new Response(prepared.bytes.slice(position-preparedOffset,rangeEnd-preparedOffset),{status:range.partial?206:200,headers});
+  }
   const body=new ReadableStream({
    async pull(stream){try{controller.signal.throwIfAborted();if(position>range.end+audioStart){cleanup();stream.close();return;}if(!prepared){const opening=position<openingEnd,width=fragments?OPENING_AUDIO_BYTES:262144;preparedOffset=opening?audioStart+Math.floor((position-audioStart)/OPENING_AUDIO_BYTES)*OPENING_AUDIO_BYTES:Math.floor(position/width)*width;prepared=await loadAudioChunk(capability,token,preparedOffset,Math.min(width,(opening?openingEnd:capability.sizeBytes)-preparedOffset),controller.signal,fragments||opening);}const stop=Math.min(range.end+audioStart+1,preparedOffset+prepared.bytes.byteLength);if(stop<=position)throw new Error("The audio range ended before playback could continue.");stream.enqueue(prepared.bytes.slice(position-preparedOffset,stop-preparedOffset));prepared=undefined;position=stop;}catch(error){cleanup();controller.abort(error);stream.error(error);}},
    cancel(reason){cleanup();controller.abort(reason);}

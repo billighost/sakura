@@ -18,6 +18,7 @@ const token=await encode({token:{id:account.id,name:account.username},secret,sal
 const recordingId='80000000-0000-4000-8000-000000000099',assetId='81000000-0000-4000-8000-000000000099';
 const track={id:recordingId,recordingId,title:'Startup race fixture',artists:['Audit Ensemble'],artistsComplete:true,durationMs:180000,reference:{provider:'deezer',id:'99'},references:[{provider:'deezer',id:'99'}]};
 const nextTrack={...track,id:'80000000-0000-4000-8000-000000000098',recordingId:'80000000-0000-4000-8000-000000000098',title:'The next lyric fixture',reference:{provider:'deezer',id:'98'},references:[{provider:'deezer',id:'98'}]};
+const savedTrack={...nextTrack,id:'80000000-0000-4000-8000-000000000097',recordingId:'80000000-0000-4000-8000-000000000097',title:'Saved continuation fixture',reference:{provider:'deezer',id:'97'},references:[{provider:'deezer',id:'97'}]};
 const rate=8000,samples=rate*180;
 let wav=Buffer.alloc(44+samples*2);
 wav.write('RIFF',0);wav.writeUInt32LE(wav.length-8,4);wav.write('WAVEfmt ',8);wav.writeUInt32LE(16,16);wav.writeUInt16LE(1,20);wav.writeUInt16LE(1,22);wav.writeUInt32LE(rate,24);wav.writeUInt32LE(rate*2,28);wav.writeUInt16LE(2,32);wav.writeUInt16LE(16,34);wav.write('data',36);wav.writeUInt32LE(samples*2,40);
@@ -70,13 +71,13 @@ const proxy=createServer(async(request,response)=>{
    if(path==='/api/auth/session'){json(response,{user:account});return;}
    if(path==='/api/v2/library/state'){json(response,{favoriteStates:{}});return;}if((path==='/api/v2/bootstrap'||path==='/api/v2/profile')){json(response,{profile:account,stats:{},topArtists:[]});return;}
    if(path==='/api/v2/settings'){const result=settingsApi.handle({url:url.href,method,headers:request.headers,body:input});json(response,result.json,result.status);return;}
-   if(path==='/api/v2/smart-queue'&&method==='POST'){const result=settingsApi.handle({url:url.href,method,headers:request.headers,body:input});json(response,result.json,result.status);return;}
-   if(path==='/api/v2/library'){json(response,{recordings:scenario==='lyrics-change'?[track,nextTrack]:[scenario==='slow-progressive'?{...track,readyPlayback:ready}:track],playlists:[]});return;}
+   if(path==='/api/v2/smart-queue'&&method==='POST'){if(scenario.startsWith('background-')){json(response,{tracks:[]});return;}const result=settingsApi.handle({url:url.href,method,headers:request.headers,body:input});json(response,result.json,result.status);return;}
+   if(path==='/api/v2/library'){json(response,{recordings:scenario==='background-offline'?[track,nextTrack,savedTrack]:['lyrics-change','background-stream'].includes(scenario)?[track,nextTrack]:[scenario==='slow-progressive'?{...track,readyPlayback:ready}:track],playlists:[]});return;}
    if(path==='/api/v2/listening-session'){
     if(method==='PUT'){session={state:input.state,revision:input.revision+1,deviceId:input.deviceId,updatedAt:Date.now()};json(response,{accepted:true,session,serverTime:Date.now()});}
     else json(response,{session,serverTime:Date.now()});return;
    }
-   if(path==='/api/v2/recordings/resolve'){if(scenario==='restored-download'){json(response,{error:'Fixture connection interrupted'},503);return;}const subject=input.reference?.id==='98'?nextTrack:track;json(response,{status:'resolved',recording:{...subject,metadata:{title:subject.title,artists:subject.artists,artistsComplete:true,durationMs:subject.durationMs}},playback:scenario==='fallback-race'?{url:'/fixture-first.wav',fallbackUrl:'/fixture-fallback.wav',assetId:'fixture',sizeBytes:wav.length}:['promise-failure','lyrics-change','mobile-nav'].includes(scenario)?{url:'/fixture-direct.wav',assetId:'fixture',sizeBytes:wav.length}:ready});return;}
+   if(path==='/api/v2/recordings/resolve'){if(scenario==='restored-download'){json(response,{error:'Fixture connection interrupted'},503);return;}const subject=input.reference?.id==='98'?nextTrack:track;json(response,{status:'resolved',recording:{...subject,metadata:{title:subject.title,artists:subject.artists,artistsComplete:true,durationMs:subject.durationMs}},playback:scenario==='fallback-race'?{url:'/fixture-first.wav',fallbackUrl:'/fixture-fallback.wav',assetId:'fixture',sizeBytes:wav.length}:['promise-failure','lyrics-change','mobile-nav','background-stream','background-offline'].includes(scenario)?{url:'/fixture-direct.wav'+(scenario.startsWith('background-')?'?track='+subject.recordingId:''),assetId:'fixture',sizeBytes:wav.length}:scenario==='background-progressive'?{...ready,url:fallbackUrl}:ready});return;}
    if(path==='/api/v2/lyrics'){if(scenario==='lyrics-change'){const next=url.searchParams.get('title')===nextTrack.title;if(next)await pause(650);json(response,{status:'matched',provider:'generated fixture',timing:'synced',lines:Array.from({length:next?80:100},(_,i)=>({start:i*2,end:(i+1)*2,text:(next?'Next song':'First song')+' words '+i}))});}else json(response,{lines:[],timing:'unsynced',status:'unavailable'});return;}
    if(!['GET','HEAD'].includes(method)){report.blockedWrites.push({path,method});json(response,{error:'Unexpected synthetic mutation'},503);return;}
    json(response,{items:[],recordings:[],schedule:{timeZone:'Africa/Lagos'}});return;
@@ -108,7 +109,7 @@ const browserName=process.env.SAKURA_TEST_BROWSER||'chrome';
 const browser=browserName==='webkit'?null:await chromium.launch({channel:'chrome',headless:true});
 async function open(mode){
  scenario=mode;session=null;
- const contextOptions={viewport:{width:320,height:568},isMobile:true,hasTouch:true,serviceWorkers:['slow-progressive','restored-download'].includes(mode)?'allow':'block'};
+ const contextOptions={viewport:{width:320,height:568},isMobile:true,hasTouch:true,serviceWorkers:['slow-progressive','restored-download','background-progressive','background-offline'].includes(mode)?'allow':'block'};
  // The Windows WebKit port cannot persist Blob data in ephemeral contexts.
  // Keep this generated fixture's storage in its own private, persistent profile.
  const context=browser?await browser.newContext(contextOptions):await webkit.launchPersistentContext('.local/webkit-startup-'+mode+'-'+process.pid,{...contextOptions,headless:true});
@@ -116,9 +117,17 @@ async function open(mode){
  await context.addInitScript(mode=>{
   try{sessionStorage.setItem('sakura-ink-opening','1');}catch{}
   const NativeAudio=window.Audio;window.startupEvents=[];window.startupAlerts=[];let rejected=false;
+  if(mode.startsWith('background-')){
+   window.fixtureMediaActions={};
+   window.fixtureNativeMediaSession=!!navigator.mediaSession;
+   if(!navigator.mediaSession)Object.defineProperty(navigator,'mediaSession',{value:{setActionHandler(){}}});
+   const session=navigator.mediaSession,register=session.setActionHandler.bind(session);
+   session.setActionHandler=(action,handler)=>{register(action,handler);window.fixtureMediaActions[action]=handler;};
+   window.fixtureHidePage=()=>{Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});document.dispatchEvent(new Event('visibilitychange'));};
+  }
   navigator.serviceWorker?.addEventListener('message',event=>{if(event.data?.type==='fixture-audio-range')window.startupEvents.push({kind:'worker-range',...event.data,time:performance.now()});});
   window.Audio=function(...args){const a=new NativeAudio(...args);window.startupAudio=a;
-   for(const kind of ['error','pause','playing','loadstart','waiting','loadedmetadata'])a.addEventListener(kind,()=>window.startupEvents.push({kind,src:a.src,paused:a.paused,code:a.error?.code,time:performance.now()}));
+   for(const kind of ['error','pause','playing','loadstart','waiting','loadedmetadata','ended'])a.addEventListener(kind,()=>window.startupEvents.push({kind,src:a.src,paused:a.paused,code:a.error?.code,time:performance.now()}));
    const play=a.play.bind(a),load=a.load.bind(a);
    a.play=()=>{const src=a.src;window.startupEvents.push({kind:'play-call',src,time:performance.now()});const p=mode==='promise-failure'&&src.includes('/fixture-direct.wav')&&!rejected?(rejected=true,Promise.reject(new DOMException('Network temporarily interrupted','NetworkError'))):play();p.then(()=>window.startupEvents.push({kind:'play-resolved',src,time:performance.now()}),e=>window.startupEvents.push({kind:'play-rejected',src,name:e.name,time:performance.now()}));return p;};
    a.load=()=>{window.startupEvents.push({kind:'load-call',src:a.src,time:performance.now()});return load();};return a;};window.Audio.prototype=NativeAudio.prototype;
@@ -128,7 +137,7 @@ async function open(mode){
  await page.goto(base+'/library',{waitUntil:'domcontentloaded',timeout:90000});try{await page.getByRole('button',{name:'Play '+track.title,exact:true}).first().waitFor();}catch(error){await page.screenshot({path:'.local/playback-startup-opening-failure.png'});console.error(JSON.stringify({url:page.url(),body:(await page.locator('body').innerText()).slice(0,4000),pageErrors:report.pageErrors}));throw error;}
  return {context,page};
 }
-async function snapshot(page){return page.evaluate(()=>({events:window.startupEvents,alerts:window.startupAlerts,src:window.startupAudio.src,time:window.startupAudio.currentTime,paused:window.startupAudio.paused}));}
+async function snapshot(page){return page.evaluate(()=>({events:window.startupEvents,alerts:window.startupAlerts,src:window.startupAudio?.src,time:window.startupAudio?.currentTime,paused:window.startupAudio?.paused,nativeMediaSession:window.fixtureNativeMediaSession}));}
 async function storage(page){return page.evaluate(async accountId=>{const db=await new Promise((resolve,reject)=>{const r=indexedDB.open('sakura-ink-v1');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});try{return await new Promise((resolve,reject)=>{const tx=db.transaction('entries'),s=tx.objectStore('entries'),keys=s.getAllKeys(),values=s.getAll();tx.oncomplete=()=>resolve(values.result.map((value,i)=>({key:String(keys.result[i]),value})).filter(r=>r.key.startsWith('account:'+accountId+':')).map(r=>({key:r.key,status:r.value.status,requested:r.value.requested,mode:r.value.mode,offset:r.value.offset,size:r.value.blob?.size})));tx.onerror=()=>reject(tx.error);});}finally{db.close();}},account.id);}
 async function restorePrefix(page){
  await page.evaluate(async({accountId,track,assetId,sizeBytes,sha256,chunk,mimeType})=>{
@@ -144,10 +153,76 @@ async function restorePrefix(page){
  await page.reload({waitUntil:'domcontentloaded'});await page.getByRole('button',{name:'Play '+track.title,exact:true}).first().waitFor();
 }
 async function navGeometry(page){return page.evaluate(()=>{const nav=document.querySelector('nav[aria-label="Mobile navigation"]'),bar=document.querySelector('footer:has(button[aria-label="Open now playing"])');const r=nav.getBoundingClientRect(),p=bar?.getBoundingClientRect();return{viewport:visualViewport.offsetTop+visualViewport.height,layoutViewport:innerHeight,bottom:r.bottom,top:r.top,height:r.height,padding:getComputedStyle(nav).paddingBottom,barBottom:p?.bottom,barTop:p?.top};});}
+async function saveOfflineAudio(page){
+ await page.evaluate(async({owner,tracks,encoded,sha256,mimeType})=>{
+  const blob=new Blob([Uint8Array.from(atob(encoded),char=>char.charCodeAt(0))],{type:mimeType});
+  const db=await new Promise((resolve,reject)=>{const request=indexedDB.open('sakura-ink-v1');request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+  try{await new Promise((resolve,reject)=>{
+   const tx=db.transaction('entries','readwrite');
+   for(const track of tracks)tx.objectStore('entries').put({track,blob,sha256,sizeBytes:blob.size,requested:true,savedAt:Date.now()},'account:'+owner+':audio:'+track.id);
+   tx.oncomplete=resolve;tx.onabort=tx.onerror=()=>reject(tx.error);
+  });}finally{db.close();}
+ },{owner:account.id,tracks:[track,savedTrack],encoded:wav.toString('base64'),sha256,mimeType});
+}
+
+async function backgroundPlayback(page,context,mode){
+ const offline=mode==='background-offline',progressive=mode==='background-progressive';
+ if(offline)await saveOfflineAudio(page);
+ if(progressive)await page.evaluate(async()=>{
+  await navigator.serviceWorker.register('/sw.js');await navigator.serviceWorker.ready;
+  if(!navigator.serviceWorker.controller)await new Promise(resolve=>navigator.serviceWorker.addEventListener('controllerchange',resolve,{once:true}));
+ });
+ await page.getByRole('button',{name:'Play '+track.title,exact:true}).first().click();
+ await expect.poll(()=>page.evaluate(()=>window.startupAudio.currentTime>1&&!window.startupAudio.paused)).toBe(true);
+ if(offline)await context.setOffline(true);
+ const before=await page.evaluate(()=>{
+  window.fixtureHidePage();
+  window.fixtureMediaActions.pause({action:'pause'});
+  const audio=window.startupAudio;
+  return {src:audio.src,time:audio.currentTime,loads:window.startupEvents.filter(event=>event.kind==='load-call').length};
+ });
+ const bridged=before.src.includes('/_sakura/audio/');
+ if(progressive&&!bridged){
+  assert.equal(browserName,'webkit','Chromium must exercise the progressive transport');
+  assert.ok(before.src.endsWith(fallbackUrl),'WebKit must keep the canonical asset after the media probe fails');
+  assert.ok((await snapshot(page)).events.some(event=>event.kind==='play-call'&&event.src.includes('/_sakura/audio/')));
+ }
+ if(offline)assert.ok(before.src.startsWith('blob:'));
+ await expect.poll(()=>page.evaluate(()=>window.startupAudio.paused)).toBe(true);
+ await page.evaluate(()=>window.fixtureMediaActions.play({action:'play'}));
+ await expect.poll(()=>page.evaluate(()=>window.startupAudio.currentTime)).toBeGreaterThan(before.time+.25);
+ const resumed=await snapshot(page);
+ assert.equal(resumed.src,before.src);
+ assert.equal(resumed.events.filter(event=>event.kind==='load-call').length,before.loads);
+ if(!progressive){
+  await page.evaluate(()=>{window.startupAudio.currentTime=window.startupAudio.duration-.3;});
+  await expect.poll(()=>page.evaluate(()=>{
+   const audio=window.startupAudio;
+   return window.startupEvents.some(event=>event.kind==='ended')&&audio.currentTime>.5&&audio.currentTime<15&&!audio.paused;
+  })).toBe(true);
+  const after=await snapshot(page);
+  if(offline){
+   assert.ok(after.src.startsWith('blob:'));assert.notEqual(after.src,before.src);
+   assert.equal(report.apiRequests.filter(row=>row.scenario===mode&&row.path.endsWith('/audio')).length,0);
+   await expect(page.locator('footer').filter({has:page.getByRole('button',{name:'Open now playing',exact:true})})).toContainText(savedTrack.title);
+  }else{
+   assert.ok(after.src.endsWith(nextTrack.id),after.src);
+   await expect(page.locator('footer').filter({has:page.getByRole('button',{name:'Open now playing',exact:true})})).toContainText(nextTrack.title);
+  }
+ }
+ assert.deepEqual((await snapshot(page)).alerts,[]);
+ report.scenarios.push({mode,before,resumed:resumed.time,...await snapshot(page)});
+ report.checks.push(offline?'Hidden media controls resume the same saved song and natural completion skips the unsaved entry offline':progressive?'Hidden media controls resume the same '+(bridged?'progressive source':'verified WebKit fallback')+' and position':'Hidden media controls resume the same stream and natural completion starts the next unsaved recording');
+}
 try{
- for(const mode of (process.env.SAKURA_STARTUP_SCENARIOS||'fallback-race,promise-failure,slow-progressive,restored-download,lyrics-change,mobile-nav').split(',')){
+ for(const mode of (process.env.SAKURA_STARTUP_SCENARIOS||'fallback-race,promise-failure,slow-progressive,restored-download,lyrics-change,mobile-nav,background-stream,background-progressive,background-offline').split(',')){
+  if(mode==='background-offline'&&browserName==='webkit'&&process.platform==='win32'){
+   report.scenarios.push({mode,skipped:'Playwright WebKit on Windows rejects native audio Blob URLs'});
+   continue;
+  }
   const {context,page}=await open(mode);
   try{
+   if(mode.startsWith('background-')){await backgroundPlayback(page,context,mode);continue;}
    if(mode==='mobile-nav'){
     const normal=await navGeometry(page);assert.ok(Math.abs(normal.bottom-normal.viewport)<=1,JSON.stringify(normal));
     await page.evaluate(()=>{window.fixtureViewportHeight=visualViewport.height;window.fixtureViewportTop=visualViewport.offsetTop;Object.defineProperty(visualViewport,'height',{configurable:true,get:()=>window.fixtureViewportHeight});Object.defineProperty(visualViewport,'offsetTop',{configurable:true,get:()=>window.fixtureViewportTop});window.fixtureViewportHeight=480;visualViewport.dispatchEvent(new Event('resize'));});

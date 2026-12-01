@@ -36,7 +36,7 @@ function listenForChunks(){
   if(data.type==="sakura-audio-cancel"&&data.requestId){requests.get(data.requestId)?.controller.abort();return;}
   if(data.type!=="sakura-audio-chunk"||!data.token||!data.requestId||!event.ports[0])return;
   const port=event.ports[0],lease=leases.get(data.token);
-  if(!lease?.ensureChunk||typeof data.offset!=="number"||!Number.isSafeInteger(data.offset)||data.offset<0){port.postMessage({status:"unavailable"});port.close();return;}
+  if(typeof document!=="undefined"&&document.visibilityState==="hidden"||!lease?.ensureChunk||typeof data.offset!=="number"||!Number.isSafeInteger(data.offset)||data.offset<0){port.postMessage({status:"unavailable"});port.close();return;}
   const controller=new AbortController();requests.set(data.requestId,{controller,token:data.token});
   void lease.ensureChunk(data.offset!,controller.signal,data.opening===true).then(chunk=>port.postMessage({status:chunk===undefined?"unavailable":"ready"}),error=>port.postMessage({status:chunkFailureStatus(error)})).finally(()=>{requests.delete(data.requestId!);port.close();});
  });

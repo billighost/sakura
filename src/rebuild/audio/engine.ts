@@ -133,6 +133,11 @@ export class MediaAudioEngine {
   private readonly recover = (event?: Event) => {
     if (this.closed || this.suspendingOutput || this.outputRecovery && event?.type === "statechange" || this.element.paused || this.element.ended) return;
     configurePlaybackAudioSession();
+    const state = this.context?.state as string | undefined;
+    if (this.onBackgroundInterruption && typeof document !== "undefined" && document.visibilityState === "hidden" && (state === "suspended" || state === "interrupted")) {
+      this.onBackgroundInterruption();
+      return;
+    }
     // A suspended/interrupted graph is silent even while the native media
     // element continues to advance. Recover the existing graph, never reload
     // the recording or override a deliberate pause.
@@ -158,10 +163,12 @@ export class MediaAudioEngine {
     this.outputRecovery = recovery;
     void recovery.catch(() => {}).finally(() => { if (this.outputRecovery === recovery) this.outputRecovery = null; });
   };
+  private readonly onBackgroundInterruption?: () => void;
   readonly requiresVolumeGraph: boolean;
   readonly nativeVolumeFixed: boolean;
-  constructor(private readonly element: HTMLMediaElement, options: { requiresVolumeGraph?: boolean } = {}) {
+  constructor(private readonly element: HTMLMediaElement, options: { requiresVolumeGraph?: boolean; onBackgroundInterruption?: () => void } = {}) {
     this.volume = element.volume;
+    this.onBackgroundInterruption = options.onBackgroundInterruption;
     // None must remain native on iPhone/iPad too. A dry Web Audio graph still
     // uses WebKit's render/output clock and can suffer Bluetooth rate changes.
     // Companion crossfades can explicitly opt into a volume graph.
