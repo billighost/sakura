@@ -3,21 +3,52 @@ import { useRef, useState } from "react";
 import { requestJson, UserFacingError, responseIssue } from "./errors";
 import { RecoveryNotice } from "./RecoveryNotice";
 import { signIn } from "next-auth/react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { Blossom, Branch } from "./Brand";
 import { Icon } from "./Icon";
 import {useScreenActions} from "./screenActions";
 import s from "./ink.module.css";
 export function AuthForms({register=false}:{register?:boolean}){
- const router=useRouter();const query=useSearchParams();const form=useRef<HTMLFormElement>(null);const [busy,setBusy]=useState(false);const [error,setError]=useState<unknown>(null);const actions=useScreenActions(null,register?"register":"login");const registered=useRef<{username:string;email:string}|null>(null);
+ const query=useSearchParams();const form=useRef<HTMLFormElement>(null);const [busy,setBusy]=useState(false);const [error,setError]=useState<unknown>(null);const actions=useScreenActions(null,register?"register":"login");const registered=useRef<{username:string;email:string}|null>(null);
  const [passwordVisible,setPasswordVisible]=useState(false);
- async function submit(event:React.FormEvent<HTMLFormElement>){event.preventDefault();const controller=actions.begin("submit");if(!controller)return;setBusy(true);setError(null);const data=new FormData(event.currentTarget);const username=String(data.get("username")||"").trim();const email=String(data.get("email")||"").trim();const password=String(data.get("password")||"");
-  try{if(register&&(registered.current?.username!==username||registered.current?.email!==email)){await requestJson("/api/auth/register",{method:"POST",signal:controller.signal,headers:{"Content-Type":"application/json"},body:JSON.stringify({username,email,password})},{context:"account"});if(!actions.current("submit",controller))return;registered.current={username,email};}
+ async function submit(event:React.FormEvent<HTMLFormElement>){
+  event.preventDefault();
+  const controller=actions.begin("submit");
+  if(!controller)return;
+  setBusy(true);setError(null);
+  const data=new FormData(event.currentTarget);
+  const username=String(data.get("username")||"").trim();
+  const email=String(data.get("email")||"").trim();
+  const password=String(data.get("password")||"");
+  let navigating=false;
+  try{
+   if(register&&(registered.current?.username!==username||registered.current?.email!==email)){
+    await requestJson("/api/auth/register",{method:"POST",signal:controller.signal,headers:{"Content-Type":"application/json"},body:JSON.stringify({username,email,password})},{context:"account"});
+    if(!actions.current("submit",controller))return;
+    registered.current={username,email};
+   }
    if(!actions.current("submit",controller))return;
-   const result=await signIn("credentials",{identifier:register?username:String(data.get("identifier")||"").trim(),password,redirect:false});if(!actions.current("submit",controller))return;if(!result?.ok||result.error)throw new UserFacingError(result?.error==="CredentialsSignin"?responseIssue(400,{error:"Invalid credentials"},"account"):responseIssue(503,null,"account"));
-   const next=query.get("next");const target=next?.startsWith("/")&&!next.startsWith("//")&&!next.includes("\\")?next:"/home";router.replace(register?"/onboarding":target);router.refresh();
-  }catch(e){if(actions.current("submit",controller))setError(e);}finally{if(actions.finish("submit",controller))setBusy(false);}
+   const fallback=new URL(register?"/onboarding":"/home",window.location.origin);
+   const next=register?null:query.get("next");
+   let target=fallback;
+   if(next?.startsWith("/")&&!next.startsWith("//")&&!next.includes("\\")){
+    try{
+     const requested=new URL(next,fallback);
+     if(requested.origin===fallback.origin)target=requested;
+    }catch{/* Keep the default destination for a malformed return URL. */}
+   }
+   const result=await signIn("credentials",{
+    identifier:register?username:String(data.get("identifier")||"").trim(),
+    password,redirect:false,redirectTo:target.href,
+   });
+   if(!actions.current("submit",controller))return;
+   if(!result?.ok||result.error)throw new UserFacingError(result?.error==="CredentialsSignin"?responseIssue(400,{error:"Invalid credentials"},"account"):responseIssue(503,null,"account"));
+   // Start the signed-in page with the new cookie and a fresh router state.
+   window.location.replace(target.href);
+   navigating=true;
+  }catch(e){if(actions.current("submit",controller))setError(e);}
+  finally{if(actions.finish("submit",controller)&&!navigating)setBusy(false);}
  }
  return <div className={s.authRoot}>
   <div className={s.authArtwork}>
