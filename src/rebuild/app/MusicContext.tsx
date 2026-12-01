@@ -64,8 +64,8 @@ export function useMusic(){const value=useContext(Context);if(!value)throw new E
 export function usePlaybackProgressStore(){const store=useContext(ProgressContext);if(!store)throw new Error("MusicProvider playback progress is required.");return store;}
 export function usePlaybackProgress(){const store=usePlaybackProgressStore();return useSyncExternalStore(store.subscribe,store.getSnapshot,store.getServerSnapshot);}
 interface Resolved {track:MusicTrack;url:string;assetId:string;sizeBytes:number;resolvedAt:number;fallbackUrl?:string;sha256?:string;mimeType?:string}
-interface PlaybackRecovery {token:number;entryId:string;accountId:string;attempt:number;timer?:ReturnType<typeof setTimeout>;resume:()=>void}
-interface ActivePlaybackSource {token:number;fallbackUrl:string|undefined;used:boolean;recoveryAttempt:number;recoveryPositionMs:number;progressive:boolean;transport:number;release?:()=>void}
+interface PlaybackRecovery {token:number;entryId:string;accountId:string;attempt:number;timer?:ReturnType<typeof setTimeout>;resume:(immediate?:boolean)=>void}
+interface ActivePlaybackSource {token:number;fallbackUrl:string|undefined;used:boolean;recoveryAttempt:number;recoveryPositionMs:number;skipDeviceAudio:boolean;progressive:boolean;transport:number;release?:()=>void}
 interface QueueStream {accountId:string;entryId:string;controller:AbortController;source?:Resolved}
 interface PreparedQueueAudio {accountId:string;track:MusicTrack;url:string;fallbackUrl?:string;release?:()=>void}
 const MAX_PLAYBACK_RECOVERIES=3;
@@ -112,7 +112,7 @@ export function MusicProvider({children}:{children:ReactNode}){
  const pendingMediaRestore=useRef<{token:number;address:string;positionMs:number}|null>(null);
  const mediaActions=useRef<Partial<Record<MediaSessionAction,MediaSessionActionHandler>>>({});
  const listeningSync=useRef<ListeningSync|null>(null);const restoredPosition=useRef(0);const sleepUntil=useRef<number|null>(null);const lastSnapshot=useRef(0);const logoutJob=useRef<Promise<void>|null>(null);const removeJobs=useRef(new Map<string,Promise<boolean>>());const likedRef=useRef(new Set<string>());const favoriteVersion=useRef(0);const downloadSnapshot=useRef<Record<string,DownloadEntry>>({});const requestedDownloads=useRef(new Map<string,Promise<void>>());const downloadManager=useRef<{accountId:string;manager:DurableDownloadManager;hydrated:Promise<void>}|null>(null);const sourceFlights=useRef(new SharedFlight<Resolved>());const indexFlights=useRef(new SharedFlight<MusicTrack>());
- const playbackChoiceVersion=useRef(0);const nativeSound=useRef({muted:false,volume:.8});
+ const playbackChoiceVersion=useRef(0);const pendingQueueAdvance=useRef<number|null>(null);const nativeSound=useRef({muted:false,volume:.8});
  const runtime=useRef({account,track,status,queue,currentEntryId,shuffle,repeat,settings,volume});const audible=useRef({eventId:"",sequence:0,ms:0,totalMs:0,terminal:false,last:0,media:0,context:"direct",contextId:null as string|null});const nextRef=useRef<()=>void>(()=>{});const activeSource=useRef<ActivePlaybackSource|null>(null);const playbackWatchdog=useRef<{arm:()=>void;clear:()=>void}>({arm:()=>{},clear:()=>{}});const playbackRecovery=useRef<PlaybackRecovery|null>(null);const playbackFallback=useRef<()=>boolean>(()=>false);
  const unflushedAudio=useRef<{eventId:string;slices:{start:number;end:number;ms:number}[]}>({eventId:"",slices:[]});
  useEffect(()=>{runtime.current={account,track,status,queue,currentEntryId,shuffle,repeat,settings,volume};},[account,track,status,queue,currentEntryId,shuffle,repeat,settings,volume]);
@@ -173,7 +173,7 @@ export function MusicProvider({children}:{children:ReactNode}){
   }
  }
  /** A media request can expire while its durable download is still retrying. Reopen it without stopping that job. */
- function recoverPlayback(attempt:number){
+ function recoverPlayback(attempt:number,skipDeviceAudio=false){
   if(expireSleep())return true;const r=runtime.current,a=audio.current,entry=r.queue.find(item=>item.entryId===r.currentEntryId);
   if(playbackRecovery.current)return true;
   if(attempt>=MAX_PLAYBACK_RECOVERIES||!r.account||!r.track||!a||!a.src&&r.status!=="resolving"&&r.status!=="buffering"&&attempt===0||!entry||!["resolving","buffering","playing"].includes(r.status))return false;
@@ -181,15 +181,17 @@ export function MusicProvider({children}:{children:ReactNode}){
   const token=++generation.current;resolveController.current?.abort();playbackWatchdog.current.clear();activeSource.current?.release?.();activeSource.current=null;
   const pending:PlaybackRecovery={token,entryId:entry.entryId,accountId:r.account.id,attempt:attempt+1,resume:()=>{}};playbackRecovery.current=pending;
   runtime.current.status="buffering";setStatus("buffering");setError(null);a.pause();a.removeAttribute("src");a.load();
-  pending.resume=()=>{
-   if(playbackRecovery.current!==pending||pending.timer||navigator.onLine===false)return;
-   pending.timer=setTimeout(()=>{
-    pending.timer=undefined;
-    if(playbackRecovery.current!==pending||token!==generation.current||activeAccountId.current!==pending.accountId||runtime.current.currentEntryId!==pending.entryId||runtime.current.status!=="buffering")return;
-    if(navigator.onLine===false)return;
-    const current=runtime.current.queue.find(item=>item.entryId===pending.entryId);if(!current){cancelPlaybackRecovery();return;}
-    void startEntry(current,restoredPosition.current,pending.attempt);
-   },750*2**attempt);
+  const restart=()=>{
+   pending.timer=undefined;
+   if(playbackRecovery.current!==pending||token!==generation.current||activeAccountId.current!==pending.accountId||runtime.current.currentEntryId!==pending.entryId||runtime.current.status!=="buffering"||navigator.onLine===false)return;
+   const current=runtime.current.queue.find(item=>item.entryId===pending.entryId);
+   if(!current){cancelPlaybackRecovery();return;}
+   void startAttachedEntry(current,restoredPosition.current,pending.attempt,undefined,false,skipDeviceAudio);
+  };
+  pending.resume=(immediate=false)=>{
+   if(playbackRecovery.current!==pending||navigator.onLine===false)return;
+   if(immediate){if(pending.timer)clearTimeout(pending.timer);restart();}
+   else if(!pending.timer)pending.timer=setTimeout(restart,750*2**attempt);
   };
   pending.resume();return true;
  }
@@ -488,40 +490,38 @@ export function MusicProvider({children}:{children:ReactNode}){
  },[connectionVersion]);
  useEffect(()=>{const engineFor=(element:HTMLAudioElement)=>new MediaAudioEngine(element,{onBackgroundInterruption:()=>{if(audio.current===element)resetNativeMedia.current();}});let a=new Audio();a.preload="metadata";a.defaultPlaybackRate=1;a.playbackRate=1;a.preservesPitch=true;a.volume=.8;audio.current=a;audioEngine.current=engineFor(a);audioEngine.current.setVolume(runtime.current.volume);let watchdog:ReturnType<typeof setTimeout>|null=null;let watchdogAnchor:{source:unknown;token:number;url:string;position:number}|null=null;
   const clearWatchdog=()=>{if(watchdog)clearTimeout(watchdog);watchdog=null;watchdogAnchor=null;};
-  const failPlayback=(error?:unknown)=>{
+  const failPlayback=(error?:unknown,stalled=false)=>{
    if(expireSleep())return;
    const source=activeSource.current,code=a.error?.code,failure=error||new Error("The audio source failed");
-   const transient=(error instanceof Error||error instanceof DOMException)&&["NetworkError","TimeoutError"].includes(error.name);
-   if(navigator.onLine===false){
-    if(skipFailedAutomatic(failure))return;
-    const r=runtime.current;
-    if(!a.src.startsWith("blob:")&&r.repeat!=="one"&&plannedQueueAudio().some(availableOnDevice)){
-     stopPlaybackTransport();nextRef.current();return;
-    }
-   }
-   if(source&&(code===2||code===4&&source.progressive||transient)&&recoverPlayback(source.recoveryAttempt))return;
+   const deviceAudio=a.src.startsWith("blob:"),offline=navigator.onLine===false;
+   const transient=stalled||code===2||(error instanceof Error||error instanceof DOMException)&&["NetworkError","TimeoutError"].includes(error.name);
+   if(deviceAudio&&retryDeviceAudio())return;
+   const failedDeviceAudio=deviceAudio||source?.skipDeviceAudio===true;
+   if((failedDeviceAudio||offline||transient&&document.visibilityState==="hidden")&&continueWithCachedAudio(failedDeviceAudio))return;
+   if(offline&&skipFailedAutomatic(failure))return;
+   if(!deviceAudio&&source&&(transient||code===4&&source.progressive)&&recoverPlayback(source.recoveryAttempt,source.skipDeviceAudio))return;
    if(skipFailedAutomatic(failure))return;
    if(runtime.current.track)readySources.current.delete(runtime.current.track.id);
    stopPlaybackTransport();runtime.current.status="error";setStatus("error");setError("This audio source stopped responding. Try the song again.");
   };
-  const switchToFallback=()=>{const source=activeSource.current;if(!a.src||!source?.fallbackUrl||source.used||source.token!==generation.current||!["resolving","buffering","playing"].includes(runtime.current.status))return false;clearWatchdog();source.used=true;collectAudible();restoredPosition.current=playbackPosition();runtime.current.status="buffering";setStatus("buffering");setError(null);attachPlaybackSource(a,source.fallbackUrl,source.token);if(runtime.current.track){runtime.current.track={...runtime.current.track,audioUrl:source.fallbackUrl};setTrack(runtime.current.track);}void playAttachedAudio(source).catch(error=>{if(activeSource.current===source&&source.token===generation.current&&!holdBlockedPlayback(error))failPlayback(error);});return true;};
+  const switchToFallback=()=>{const source=activeSource.current;if(navigator.onLine===false||!a.src||!source?.fallbackUrl||source.used||source.token!==generation.current||!["resolving","buffering","playing"].includes(runtime.current.status))return false;clearWatchdog();source.used=true;collectAudible();restoredPosition.current=playbackPosition();runtime.current.status="buffering";setStatus("buffering");setError(null);attachPlaybackSource(a,source.fallbackUrl,source.token);if(runtime.current.track){runtime.current.track={...runtime.current.track,audioUrl:source.fallbackUrl};setTrack(runtime.current.track);}void playAttachedAudio(source).catch(error=>{if(activeSource.current===source&&source.token===generation.current&&!holdBlockedPlayback(error))failPlayback(error);});return true;};
   const armWatchdog=()=>{
-   const source=activeSource.current;if(!source||!a.src||a.src.startsWith("blob:")||source.token!==generation.current){clearWatchdog();return;}
+   const source=activeSource.current;if(!source||!a.src||source.token!==generation.current||a.ended||["paused","idle","error"].includes(runtime.current.status)){clearWatchdog();return;}
    const position=a.currentTime,token=source.token,url=a.src;
    // Repeated waiting/stalled/timeupdate events are not progress and must not postpone recovery.
    if(watchdog&&watchdogAnchor?.source===source&&watchdogAnchor.token===token&&watchdogAnchor.url===url&&Math.abs(position-watchdogAnchor.position)<.05)return;
    clearWatchdog();watchdogAnchor={source,token,url,position};watchdog=setTimeout(()=>{
     watchdog=null;watchdogAnchor=null;const current=activeSource.current;
-    if(current===source&&current.token===token&&token===generation.current&&a.src===url&&!["paused","idle","error"].includes(runtime.current.status)){
+    if(current===source&&current.token===token&&token===generation.current&&a.src===url&&!a.ended&&!["paused","idle","error"].includes(runtime.current.status)){
      if(Math.abs(a.currentTime-position)>=.05){armWatchdog();return;}
-     if(navigator.onLine===false||!switchToFallback()&&!recoverPlayback(current.recoveryAttempt))failPlayback();
+     if(!switchToFallback())failPlayback(undefined,true);
     }
    },12000);
   };
   playbackWatchdog.current={arm:armWatchdog,clear:clearWatchdog};playbackFallback.current=switchToFallback;
-  const time=()=>{if(!a.src||!activeSource.current||expireSleep())return;restorePlaybackPosition(a);collectAudible();const source=activeSource.current;if(source&&a.currentTime*1000-source.recoveryPositionMs>=5000){source.recoveryAttempt=0;automaticFailures.current=0;}if(runtime.current.status==="playing"&&Date.now()-lastSnapshot.current>5000)saveListening(false);progressStore.update({positionMs:playbackPosition(),...(Number.isFinite(a.duration)?{durationMs:a.duration*1000}:{})});armWatchdog();};
+  const time=()=>{if(!a.src||!activeSource.current||expireSleep())return;restorePlaybackPosition(a);collectAudible();const source=activeSource.current;if(source&&!a.seeking&&runtime.current.status==="playing"&&a.currentTime*1000-source.recoveryPositionMs>=5000){source.recoveryAttempt=0;automaticFailures.current=0;}if(runtime.current.status==="playing"&&Date.now()-lastSnapshot.current>5000)saveListening(false);progressStore.update({positionMs:playbackPosition(),...(Number.isFinite(a.duration)?{durationMs:a.duration*1000}:{})});armWatchdog();};
   const playing=()=>{if(!a.src||!activeSource.current||a.paused||expireSleep())return;finishClientJourney("playback");restorePlaybackPosition(a);void audioEngine.current?.resume().catch(()=>{});runtime.current.status="playing";setStatus("playing");setSystemPlaybackState("playing");audible.current.last=performance.now();audible.current.media=a.currentTime;armWatchdog();continuationRef.current();};
-  const paused=()=>{if(!a.paused||a.ended||playbackRecovery.current||runtime.current.status==="buffering"&&pendingMediaRestore.current?.token===generation.current)return;clearWatchdog();collectAudible({paused:false});flushListen();if(!["resolving","error","idle"].includes(runtime.current.status)){
+  const paused=()=>{if(!activeSource.current||!a.paused||a.ended||playbackRecovery.current)return;clearWatchdog();collectAudible({paused:false});flushListen();if(!["resolving","error","idle"].includes(runtime.current.status)){
    // Native controls and device interruptions can pause outside pause(). Their
    // choice must also win over an unfinished source or automatic queue lookup.
    if(runtime.current.status!=="paused")playbackChoiceVersion.current++;
@@ -620,7 +620,7 @@ export function MusicProvider({children}:{children:ReactNode}){
   }
   return startAttachedEntry(entry,resumeMs,recoveryAttempt,sourceContext,automatic);
  }
- async function startAttachedEntry(entry:QueueEntry,resumeMs=0,recoveryAttempt=0,sourceContext?:{context:string;contextId?:string},automatic=false){
+ async function startAttachedEntry(entry:QueueEntry,resumeMs=0,recoveryAttempt=0,sourceContext?:{context:string;contextId?:string},automatic=false,skipDeviceAudio=false){
   if(expireSleep())return;
   if(recoveryAttempt===0)automaticPlaybackEntry.current=automatic?entry.entryId:null;
   const r=runtime.current,owner=r.account?.id;
@@ -641,8 +641,6 @@ export function MusicProvider({children}:{children:ReactNode}){
   playbackWatchdog.current.clear();
   runtime.current.status="resolving";
   // Keep the element in its media session while looking up the next occurrence.
-  // A replacement source resets the native media element when it is ready.
-  audio.current.pause();
   activeSource.current?.release?.();
   activeSource.current=null;
   runtime.current.track=entry.track;
@@ -671,7 +669,7 @@ export function MusicProvider({children}:{children:ReactNode}){
    updateQueue(runtime.current.queue.map(item=>item.entryId===entry.entryId?{...item,track:canonical}:item),false);
    setDuration(canonical.durationMs);
    if(fallbackUrl===address)fallbackUrl=undefined;
-   const source:ActivePlaybackSource={token,fallbackUrl,used:false,recoveryAttempt,recoveryPositionMs:resumeMs,progressive:new URL(address,location.href).pathname.startsWith("/_sakura/audio/"),transport:0,release};
+   const source:ActivePlaybackSource={token,fallbackUrl,used:false,recoveryAttempt,recoveryPositionMs:resumeMs,skipDeviceAudio,progressive:new URL(address,location.href).pathname.startsWith("/_sakura/audio/"),transport:0,release};
    activeSource.current=source;
    runtime.current.status="buffering";setStatus("buffering");
    attachPlaybackSource(a,address,token);
@@ -702,8 +700,11 @@ export function MusicProvider({children}:{children:ReactNode}){
    if(!refreshSource&&stream&&backgroundOnline()&&!hasCompleteAudio(entry)){
     await startSource(stream.track,stream.url,stream.fallbackUrl);return;
    }
+   // Synchronous handoffs above let load() retire the old media. Pause here
+   // before yielding so a slow lookup cannot keep playing the old song.
+   audio.current?.pause();
    const localId=effectiveId(entry.track);
-   const local=await localRead<OfflineAudio>(owner,"audio:"+localId).catch(()=>undefined);
+   const local=skipDeviceAudio?undefined:await localRead<OfflineAudio>(owner,"audio:"+localId).catch(()=>undefined);
    if(!current())return;
    const complete=validOfflineAudio(local)&&local.track.id===localId&&(!entry.localOnly||local.requested!==false);
    if(complete){
@@ -726,7 +727,7 @@ export function MusicProvider({children}:{children:ReactNode}){
     sourceLookupPending=false;
    }
    if(!current())return;
-   if(backgroundOnline()){await startSource(result.track,result.url,result.fallbackUrl);return;}
+   if(backgroundOnline()||skipDeviceAudio){await startSource(result.track,result.url,result.fallbackUrl);return;}
    const managed=managerFor(owner);await managed.hydrated;
    if(!current())return;
    managed.manager.setPriorities(upcomingQueue(runtime.current.queue,runtime.current.currentEntryId).map(item=>effectiveId(item.track)),result.track.id);
@@ -752,8 +753,13 @@ export function MusicProvider({children}:{children:ReactNode}){
   }catch(e){
    if(!current()||expireSleep())return;
    const name=(e instanceof Error||e instanceof DOMException)?e.name:"";
+   const deviceAudio=usingDeviceAudio();
+   const retryable=!["NotAllowedError","AbortError","DownloadIntegrityError","NotSupportedError"].includes(name)&&["connection","offline","busy"].includes(userIssue(e,"playback").kind);
+   if(deviceAudio&&name!=="AbortError"&&retryDeviceAudio())return;
+   const failedDeviceAudio=deviceAudio||skipDeviceAudio;
+   if(name!=="AbortError"&&(failedDeviceAudio||retryable&&(navigator.onLine===false||document.visibilityState==="hidden"))&&continueWithCachedAudio(failedDeviceAudio))return;
    if((navigator.onLine===false||["NotSupportedError","DownloadIntegrityError"].includes(name))&&skipFailedAutomatic(e))return;
-   if((recoveryAttempt>0||sourceLookupPending||chunkLookupPending||!!activeSource.current)&&!["NotAllowedError","AbortError","DownloadIntegrityError","NotSupportedError"].includes(name)&&["connection","offline","busy"].includes(userIssue(e,"playback").kind)&&recoverPlayback(recoveryAttempt))return;
+   if((recoveryAttempt>0||sourceLookupPending||chunkLookupPending||!!activeSource.current)&&retryable&&recoverPlayback(recoveryAttempt,skipDeviceAudio))return;
    if(skipFailedAutomatic(e))return;
    stopPlaybackTransport();runtime.current.status="error";setStatus("error");setError(userMessage(e,"playback"));
   }finally{if(partialUrl)revokePartialPlaybackUrl(partialUrl);}
@@ -780,10 +786,15 @@ export function MusicProvider({children}:{children:ReactNode}){
   const prepared=preparedQueueAudio.current.get(entry.entryId);
   return hasCompleteAudio(entry)||prepared?.accountId===activeAccountId.current&&prepared.url.startsWith("blob:");
  }
- function plannedQueueAudio(){
-  const r=runtime.current,selected=nextPlan.current.reserve({queue:r.queue,currentEntryId:r.currentEntryId,shuffle:r.shuffle,repeat:r.repeat,anchorEntryId:repeatAnchorEntry.current,
-   eligible:entry=>!automaticFailed(effectiveId(entry.track))&&(navigator.onLine!==false||availableOnDevice(entry)),
+ function reserveNext(eligible:(entry:QueueEntry)=>boolean){
+  const r=runtime.current;
+  if(r.repeat==="all"&&!r.queue.some(entry=>entry.entryId===repeatAnchorEntry.current))repeatAnchorEntry.current=r.currentEntryId;
+  return nextPlan.current.reserve({queue:r.queue,currentEntryId:r.currentEntryId,shuffle:r.shuffle,repeat:r.repeat,anchorEntryId:repeatAnchorEntry.current,
+   eligible:entry=>!automaticFailed(effectiveId(entry.track))&&eligible(entry),
   });
+ }
+ function plannedQueueAudio(){
+  const r=runtime.current,selected=reserveNext(entry=>navigator.onLine!==false||availableOnDevice(entry));
   const entries=selected?[selected,...upcomingQueue(r.queue,r.currentEntryId)]:upcomingQueue(r.queue,r.currentEntryId);
   return [...new Map(entries.filter(entry=>entry.entryId!==r.currentEntryId).map(entry=>[entry.entryId,entry])).values()].slice(0,r.settings.audioQuality==="high"?3:2);
  }
@@ -936,13 +947,15 @@ export function MusicProvider({children}:{children:ReactNode}){
  function resumePlayback(){
   if(expireSleep())return;
   const a=audio.current,r=runtime.current;
+  if(pendingQueueAdvance.current===playbackChoiceVersion.current)return;
+  if(playbackRecovery.current){playbackRecovery.current.resume(true);return;}
   if(!a||r.status==="idle"||r.status==="resolving"||r.status==="buffering"&&(!a.paused||!activeSource.current)||r.status==="playing"&&!a.paused)return;
   automaticFailures.current=0;automaticPlaybackEntry.current=null;playbackChoiceVersion.current++;
   const source=activeSource.current;
   if(a.src&&source&&r.status!=="error"&&!a.error){
-   if(a.ended){
-    a.currentTime=0;restoredPosition.current=0;setPosition(0);
-    audible.current={...audible.current,eventId:cryptoId(),sequence:0,ms:0,totalMs:0,terminal:false,last:performance.now(),media:0};
+   if(a.ended){a.currentTime=0;restoredPosition.current=0;setPosition(0);}
+   if(audible.current.terminal){
+    audible.current={...audible.current,eventId:cryptoId(),sequence:0,ms:0,totalMs:0,terminal:false,last:performance.now(),media:a.currentTime};
    }
    beginClientJourney("playback");
    void applyAudioTechnology(audioTechnology(r.settings.audioTechnology)).catch(()=>{});
@@ -953,7 +966,11 @@ export function MusicProvider({children}:{children:ReactNode}){
    playbackWatchdog.current.arm();
    void playAttachedAudio(attached).catch(error=>{
     if(attached!==activeSource.current||token!==generation.current||holdBlockedPlayback(error))return;
-    if(playbackFallback.current()||recoverPlayback(attached.recoveryAttempt))return;
+    if(playbackFallback.current())return;
+    const deviceAudio=usingDeviceAudio();
+    if(deviceAudio&&retryDeviceAudio())return;
+    if((deviceAudio||navigator.onLine===false||document.visibilityState==="hidden")&&continueWithCachedAudio(deviceAudio))return;
+    if(!deviceAudio&&recoverPlayback(attached.recoveryAttempt,attached.skipDeviceAudio))return;
     stopPlaybackTransport();runtime.current.status="error";setStatus("error");setError(userMessage(error,"playback"));
    });
   }else if(r.track){
@@ -977,19 +994,44 @@ export function MusicProvider({children}:{children:ReactNode}){
   const current=r.queue.findIndex(item=>item.entryId===r.currentEntryId);updateQueue(r.queue.filter((item,index)=>index<=current||item.priority==="manual"||!automaticFailed(effectiveId(item.track))),false);
   nextRef.current();return true;
  }
+ function usingDeviceAudio(){return !!activeSource.current&&audio.current?.src.startsWith("blob:")===true;}
+ function retryDeviceAudio(){
+  const r=runtime.current;
+  if(navigator.onLine===false||r.queue.find(entry=>entry.entryId===r.currentEntryId)?.localOnly)return false;
+  return recoverPlayback(activeSource.current?.recoveryAttempt??0,true);
+ }
+ function startNextEntry(target:QueueEntry,automatic:boolean){
+  const r=runtime.current,upcoming=upcomingQueue(r.queue,r.currentEntryId);
+  if(r.shuffle&&target.priority!=="manual"&&upcoming.length&&target.entryId!==upcoming[0].entryId&&upcoming.some(entry=>entry.entryId===target.entryId)){
+   updateQueue(reorderUpcoming(r.queue,r.currentEntryId,target.entryId,upcoming[0].entryId));
+  }
+  void startEntry(target,0,0,undefined,automatic);
+ }
+ function continueWithCachedAudio(failedDeviceAudio:boolean){
+  const r=runtime.current;
+  if(!r.track||r.repeat==="one")return false;
+  const recording=effectiveId(r.track);
+  const target=reserveNext(entry=>effectiveId(entry.track)!==recording&&availableOnDevice(entry));
+  if(!target)return false;
+  if(failedDeviceAudio)failedAutomatic.current.set(recording,Date.now());
+  playbackChoiceVersion.current++;
+  stopPlaybackTransport();startNextEntry(target,true);
+  return true;
+ }
  function next(){
   autoplayRetry.current.clear();if(expireSleep())return;const choice=++playbackChoiceVersion.current,epoch=accountGeneration.current,r=runtime.current,owner=r.account?.id;if(!owner||!r.queue.length)return;
   let offlineIds:Set<string>|null=null;
   const valid=()=>choice===playbackChoiceVersion.current&&epoch===accountGeneration.current&&!expireSleep();
   const requestedIds=new Set<string>();
   const savedFor=(entry:QueueEntry)=>availableOnDevice(entry)||offlineIds?.has(effectiveId(entry.track))===true&&(!entry.localOnly||requestedIds.has(effectiveId(entry.track)));
-  const select=(local?: (entry:QueueEntry)=>boolean)=>{const live=runtime.current;let anchor=repeatAnchorEntry.current;if(live.repeat==="all"&&(!anchor||!live.queue.some(entry=>entry.entryId===anchor))){anchor=live.currentEntryId;repeatAnchorEntry.current=anchor;}return nextPlan.current.reserve({queue:live.queue,currentEntryId:live.currentEntryId,shuffle:live.shuffle,repeat:live.repeat,anchorEntryId:anchor,eligible:entry=>!automaticFailed(effectiveId(entry.track))&&(navigator.onLine!==false||(local?local(entry):offlineIds===null||savedFor(entry)))});};
-  const start=(target:QueueEntry)=>{if(!valid())return;const live=runtime.current,upcoming=upcomingQueue(live.queue,live.currentEntryId);if(live.shuffle&&target.priority!=="manual"&&upcoming.length&&target.entryId!==upcoming[0].entryId&&upcoming.some(entry=>entry.entryId===target.entryId))updateQueue(reorderUpcoming(live.queue,live.currentEntryId,target.entryId,upcoming[0].entryId));void startEntry(target,0,0,undefined,target.priority!=="manual"||navigator.onLine===false);};
+  const select=(local?: (entry:QueueEntry)=>boolean)=>reserveNext(entry=>navigator.onLine!==false||(local?local(entry):offlineIds===null||savedFor(entry)));
+  const start=(target:QueueEntry)=>{if(valid())startNextEntry(target,target.priority!=="manual"||navigator.onLine===false);};
   // If the hidden page already holds complete audio, switch during the media
   // event instead of waiting for IndexedDB to classify the rest of the queue.
   const first=select(document.visibilityState==="hidden"?availableOnDevice:undefined);
   if(first&&(navigator.onLine!==false||availableOnDevice(first))){start(first);return;}
   if(runtime.current.status!=="playing"||!audio.current?.src||audio.current.paused){runtime.current.status="buffering";setStatus("buffering");}
+  pendingQueueAdvance.current=choice;
   void(async()=>{
    if(navigator.onLine===false){const saved=await savedAudioMetadata(owner);if(!valid())return;offlineIds=new Set(saved.map(item=>item.track.id));for(const item of saved)if(item.requested!==false)requestedIds.add(item.track.id);const current=runtime.current.queue.findIndex(item=>item.entryId===runtime.current.currentEntryId),unavailable=runtime.current.queue.slice(current+1).filter(entry=>entry.priority!=="manual"&&!savedFor(entry));
     if(unavailable.length){const kept=[...new Map([...parked.current,...unavailable].map(entry=>[entry.entryId,entry])).values()];if(kept.length>2000){notify("Bring back some of your kept picks before continuing this offline queue.");pause(false);return;}saveParkedPicks(owner,kept);}
@@ -997,11 +1039,11 @@ export function MusicProvider({children}:{children:ReactNode}){
    if(!valid())return;let target=select();
    if(!target&&runtime.current.repeat!=="all"){await fillAutoplay();if(!valid())return;target=select();if(!target){await fillAutoplay();if(!valid())return;target=select();}}
    if(!valid())return;if(target)start(target);else pause(false);
-  })().catch(()=>{if(valid())pause(false);});
+  })().catch(()=>{if(valid())pause(false);}).finally(()=>{if(pendingQueueAdvance.current===choice)pendingQueueAdvance.current=null;});
  }
  nextRef.current=next;
  function previous(){playbackChoiceVersion.current++;const a=audio.current;const r=runtime.current;const i=r.queue.findIndex(e=>e.entryId===r.currentEntryId);if(i>0)void startEntry(r.queue[i-1]);else if(a)seek(0);}
- function seek(ms:number){pendingHandoff.current?.abort();playbackChoiceVersion.current++;const a=audio.current;const bounded=boundedSeekPosition(ms,runtime.current.track?.durationMs||0,a?.src?a.duration*1000:0);restoredPosition.current=bounded;if(pendingMediaRestore.current?.token===generation.current)pendingMediaRestore.current.positionMs=bounded;setPosition(bounded);if(a?.src&&activeSource.current&&Number.isFinite(a.duration)){collectAudible();a.currentTime=Math.min(bounded/1000,a.duration);audible.current.last=performance.now();audible.current.media=a.currentTime;}saveListening();}
+ function seek(ms:number){if(pendingQueueAdvance.current===playbackChoiceVersion.current&&runtime.current.status==="buffering")pause(false);pendingHandoff.current?.abort();playbackChoiceVersion.current++;const a=audio.current;const bounded=boundedSeekPosition(ms,runtime.current.track?.durationMs||0,a?.src&&activeSource.current?a.duration*1000:0);restoredPosition.current=bounded;if(activeSource.current)activeSource.current.recoveryPositionMs=bounded;if(pendingMediaRestore.current?.token===generation.current)pendingMediaRestore.current.positionMs=bounded;setPosition(bounded);if(a?.src&&activeSource.current&&Number.isFinite(a.duration)){collectAudible();a.currentTime=Math.min(bounded/1000,a.duration);audible.current.last=performance.now();audible.current.media=a.currentTime;}saveListening();}
  function setVolume(v:number){if(!Number.isFinite(v))return;collectAudible();const bounded=Math.max(0,Math.min(1,v));runtime.current.volume=bounded;setVolumeState(bounded);if(audioEngine.current){audioEngine.current.setVolume(bounded);if(audioEngine.current.requiresVolumeGraph)void applyAudioTechnology(audioTechnology(runtime.current.settings.audioTechnology)).catch(error=>notify(error instanceof Error?error.message:"Volume could not be changed. Tap play to try again."));}else if(audio.current)audio.current.volume=bounded;void updateSettings({volume:bounded}).catch(e=>reportError(e,"save"));}
  function setShuffle(value:boolean){runtime.current.shuffle=value;setShuffleState(value);void updateSettings({shuffle:value}).catch(e=>reportError(e,"save"));}
  function setRepeat(value:"off"|"one"|"all"){if(value==="all"&&runtime.current.repeat!=="all"){pendingHandoff.current?.abort();pendingHandoff.current=null;setPreparingTrack(null);playbackChoiceVersion.current++;}repeatAnchorEntry.current=value==="all"?runtime.current.currentEntryId:null;runtime.current.repeat=value;setRepeatState(value);void updateSettings({repeat:value}).catch(e=>reportError(e,"save"));}

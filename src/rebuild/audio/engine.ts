@@ -131,13 +131,15 @@ export class MediaAudioEngine {
   private outputRecovery: Promise<void> | null = null;
   private suspendingOutput = false;
   private readonly recover = (event?: Event) => {
-    if (this.closed || this.suspendingOutput || this.outputRecovery && event?.type === "statechange" || this.element.paused || this.element.ended) return;
-    configurePlaybackAudioSession();
+    if (this.closed || this.element.paused || this.element.ended) return;
     const state = this.context?.state as string | undefined;
-    if (this.onBackgroundInterruption && typeof document !== "undefined" && document.visibilityState === "hidden" && (state === "suspended" || state === "interrupted")) {
+    const interrupted = state === "interrupted" || state === "suspended" && !this.suspendingOutput;
+    if (this.onBackgroundInterruption && typeof document !== "undefined" && document.visibilityState === "hidden" && interrupted) {
       this.onBackgroundInterruption();
       return;
     }
+    if (this.suspendingOutput || this.outputRecovery && event?.type === "statechange") return;
+    configurePlaybackAudioSession();
     // A suspended/interrupted graph is silent even while the native media
     // element continues to advance. Recover the existing graph, never reload
     // the recording or override a deliberate pause.

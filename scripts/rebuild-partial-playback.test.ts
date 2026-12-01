@@ -216,3 +216,39 @@ test("the page bridge distinguishes transient manager failures from recording-in
    revoke();
   }
 });
+
+test("deep background audit: a range requested just before lock falls back without waiting for the page",async()=>{
+ const listeners=new Map<string,EventListener>(),exports:Record<string,unknown>={};
+ const document=Object.assign(new EventTarget(),{visibilityState:"visible"});
+ const controller={postMessage(_data:unknown,ports?:MessagePort[]){if(ports){ports[0].postMessage({status:"ready",version:1});ports[0].close();}}};
+ const serviceWorker={controller,addEventListener(name:string,listener:EventListener){listeners.set(name,listener);}};
+ const context=vm.createContext({exports,module:{exports},document,navigator:{serviceWorker},location:{origin:"https://sakura.example"},crypto:webcrypto,MessageChannel,setTimeout,clearTimeout,URL,AbortController});
+ const js=ts.transpileModule(readFileSync(new URL("../src/rebuild/app/partialPlayback.ts",import.meta.url),"utf8"),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;vm.runInContext(js,context);
+ const partial=exports.partialPlaybackUrl as (id:string,source:unknown,ensure:(offset:number,signal:AbortSignal)=>Promise<unknown>)=>Promise<string|undefined>;
+ let requestSignal:AbortSignal|undefined,finish!:(value:unknown)=>void;
+ const address=await partial(accountId,{track:{id:recordingId},assetId,sizeBytes:10,sha256:"a".repeat(64),url:"/source",fallbackUrl:`/api/v2/recordings/${recordingId}/audio?assetId=${assetId}`},(_offset,signal)=>{requestSignal=signal;return new Promise(resolve=>{finish=resolve;});});
+ const registeredToken=address!.split("/").at(-1)!;
+ const replies:string[]=[];
+ const message=(requestId:string)=>listeners.get("message")!({data:{type:"sakura-audio-chunk",token:registeredToken,requestId,offset:0},ports:[{postMessage(value:{status:string}){replies.push(value.status);},close(){}}]} as unknown as Event);
+ message("before-lock");await Promise.resolve();
+ document.visibilityState="hidden";document.dispatchEvent(new Event("visibilitychange"));
+ assert.equal(requestSignal!.aborted,true);assert.deepEqual(replies,["unavailable"]);
+ finish({});await new Promise(resolve=>setImmediate(resolve));assert.deepEqual(replies,["unavailable"]);
+ document.visibilityState="visible";document.dispatchEvent(new Event("visibilitychange"));message("after-unlock");await Promise.resolve();
+ assert.equal(requestSignal!.aborted,false);finish({});await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(replies,["unavailable","ready"]);
+});
+
+test("deep background audit: a worker that retires while registering playback leaves the direct stream available",async()=>{
+ const exports:Record<string,unknown>={};
+ const channels:MessageChannel[]=[];
+ class Channel extends MessageChannel {constructor(){super();channels.push(this);}}
+ const controller={postMessage(){throw new DOMException("Worker is not active","InvalidStateError");}};
+ const serviceWorker={controller,addEventListener(){}};
+ const context=vm.createContext({exports,module:{exports},navigator:{serviceWorker},location:{origin:"https://sakura.example"},crypto:webcrypto,MessageChannel:Channel,setTimeout,clearTimeout,URL,AbortController});
+ const js=ts.transpileModule(readFileSync(new URL("../src/rebuild/app/partialPlayback.ts",import.meta.url),"utf8"),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;vm.runInContext(js,context);
+ const partial=exports.partialPlaybackUrl as (id:string,source:unknown)=>Promise<string|undefined>;
+ try{
+  assert.equal(await partial(accountId,{track:{id:recordingId},assetId,sizeBytes:10,sha256:"a".repeat(64),url:"/source",fallbackUrl:"/api/v2/recordings/"+recordingId+"/audio?assetId="+assetId}),undefined);
+ }finally{for(const channel of channels){channel.port1.close();channel.port2.close();}}
+});

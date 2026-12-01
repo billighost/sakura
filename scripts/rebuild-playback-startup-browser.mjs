@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createServer,request as httpRequest} from 'node:http';
 import {createHash} from 'node:crypto';
 import {mkdir,readFile,writeFile} from 'node:fs/promises';
-import {chromium,webkit,expect as playwrightExpect} from '@playwright/test';
+import {chromium,devices,webkit,expect as playwrightExpect} from '@playwright/test';
 import {encode} from 'next-auth/jwt';
 import 'dotenv/config';
 import {performanceApi} from './fixtures/performance-browser.mjs';
@@ -33,7 +33,7 @@ const settingsApi=performanceApi({account,catalog:{tracks:[track,nextTrack],wav}
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const report={scope:'Actual Next MusicProvider, browser media element and production service worker with generated WAV, synthetic authenticated APIs and browser-only storage; no server database writes',checks:[],scenarios:[],pageErrors:[],blockedWrites:[],apiRequests:[],mediaResponses:[],browserConsole:[],requestFailures:[]};
 let scenario='fallback-race',session=null,base;
-const ranges=[];
+const ranges=[],stalledRequests=[];
 const flights=new Set();
 const sockets=new Set();
 function json(response,value,status=200){response.writeHead(status,{'Content-Type':'application/json'});response.end(JSON.stringify(value));}
@@ -61,6 +61,7 @@ const proxy=createServer(async(request,response)=>{
   if(path==='/fixture-first.wav'){response.writeHead(503,{'Content-Type':'text/plain'});response.end('Temporarily unavailable');return;}
   if(path==='/fixture-fallback.wav'){await bytes(request,response,750);return;}
   if(path==='/fixture-direct.wav'){await bytes(request,response);return;}
+  if(path==='/fixture-stalled.wav'||path==='/fixture-stalled-fallback.wav'){stalledRequests.push(path);return;}
   // Development diagnostics use a POST-shaped read. Keep that entirely within
   // the fixture instead of forwarding it to the project server.
   if(path==='/__nextjs_original-stack-frames'){json(response,{frames:[]});return;}
@@ -72,12 +73,12 @@ const proxy=createServer(async(request,response)=>{
    if(path==='/api/v2/library/state'){json(response,{favoriteStates:{}});return;}if((path==='/api/v2/bootstrap'||path==='/api/v2/profile')){json(response,{profile:account,stats:{},topArtists:[]});return;}
    if(path==='/api/v2/settings'){const result=settingsApi.handle({url:url.href,method,headers:request.headers,body:input});json(response,result.json,result.status);return;}
    if(path==='/api/v2/smart-queue'&&method==='POST'){if(scenario.startsWith('background-')){json(response,{tracks:[]});return;}const result=settingsApi.handle({url:url.href,method,headers:request.headers,body:input});json(response,result.json,result.status);return;}
-   if(path==='/api/v2/library'){json(response,{recordings:scenario==='background-offline'?[track,nextTrack,savedTrack]:['lyrics-change','background-stream'].includes(scenario)?[track,nextTrack]:[scenario==='slow-progressive'?{...track,readyPlayback:ready}:track],playlists:[]});return;}
+   if(path==='/api/v2/library'){json(response,{recordings:['background-offline','background-gateway-loss','background-stream'].includes(scenario)?[track,nextTrack,savedTrack]:scenario==='lyrics-change'?[track,nextTrack]:[scenario==='slow-progressive'?{...track,readyPlayback:ready}:track],playlists:[]});return;}
    if(path==='/api/v2/listening-session'){
     if(method==='PUT'){session={state:input.state,revision:input.revision+1,deviceId:input.deviceId,updatedAt:Date.now()};json(response,{accepted:true,session,serverTime:Date.now()});}
     else json(response,{session,serverTime:Date.now()});return;
    }
-   if(path==='/api/v2/recordings/resolve'){if(scenario==='restored-download'){json(response,{error:'Fixture connection interrupted'},503);return;}const subject=input.reference?.id==='98'?nextTrack:track;json(response,{status:'resolved',recording:{...subject,metadata:{title:subject.title,artists:subject.artists,artistsComplete:true,durationMs:subject.durationMs}},playback:scenario==='fallback-race'?{url:'/fixture-first.wav',fallbackUrl:'/fixture-fallback.wav',assetId:'fixture',sizeBytes:wav.length}:['promise-failure','lyrics-change','mobile-nav','background-stream','background-offline'].includes(scenario)?{url:'/fixture-direct.wav'+(scenario.startsWith('background-')?'?track='+subject.recordingId:''),assetId:'fixture',sizeBytes:wav.length}:scenario==='background-progressive'?{...ready,url:fallbackUrl}:ready});return;}
+   if(path==='/api/v2/recordings/resolve'){if(scenario==='restored-download'){json(response,{error:'Fixture connection interrupted'},503);return;}const subject=input.reference?.id==='98'?nextTrack:input.reference?.id==='97'?savedTrack:track;json(response,{status:'resolved',recording:{...subject,metadata:{title:subject.title,artists:subject.artists,artistsComplete:true,durationMs:subject.durationMs}},playback:scenario==='background-gateway-loss'&&subject===nextTrack?{url:'/fixture-stalled.wav',fallbackUrl:'/fixture-stalled-fallback.wav',assetId:'fixture',sizeBytes:wav.length}:scenario==='fallback-race'?{url:'/fixture-first.wav',fallbackUrl:'/fixture-fallback.wav',assetId:'fixture',sizeBytes:wav.length}:['promise-failure','lyrics-change','mobile-nav','background-stream','background-offline','background-gateway-loss'].includes(scenario)?{url:'/fixture-direct.wav'+(scenario.startsWith('background-')?'?track='+subject.recordingId:''),assetId:'fixture',sizeBytes:wav.length}:scenario==='background-progressive'?{...ready,url:fallbackUrl}:ready});return;}
    if(path==='/api/v2/lyrics'){if(scenario==='lyrics-change'){const next=url.searchParams.get('title')===nextTrack.title;if(next)await pause(650);json(response,{status:'matched',provider:'generated fixture',timing:'synced',lines:Array.from({length:next?80:100},(_,i)=>({start:i*2,end:(i+1)*2,text:(next?'Next song':'First song')+' words '+i}))});}else json(response,{lines:[],timing:'unsynced',status:'unavailable'});return;}
    if(!['GET','HEAD'].includes(method)){report.blockedWrites.push({path,method});json(response,{error:'Unexpected synthetic mutation'},503);return;}
    json(response,{items:[],recordings:[],schedule:{timeZone:'Africa/Lagos'}});return;
@@ -109,7 +110,7 @@ const browserName=process.env.SAKURA_TEST_BROWSER||'chrome';
 const browser=browserName==='webkit'?null:await chromium.launch({channel:'chrome',headless:true});
 async function open(mode){
  scenario=mode;session=null;
- const contextOptions={viewport:{width:320,height:568},isMobile:true,hasTouch:true,serviceWorkers:['slow-progressive','restored-download','background-progressive','background-offline'].includes(mode)?'allow':'block'};
+ const contextOptions={...devices[browser?'Pixel 7':'iPhone 13'],viewport:{width:320,height:568},serviceWorkers:['slow-progressive','restored-download','background-progressive','background-offline'].includes(mode)?'allow':'block'};
  // The Windows WebKit port cannot persist Blob data in ephemeral contexts.
  // Keep this generated fixture's storage in its own private, persistent profile.
  const context=browser?await browser.newContext(contextOptions):await webkit.launchPersistentContext('.local/webkit-startup-'+mode+'-'+process.pid,{...contextOptions,headless:true});
@@ -153,7 +154,7 @@ async function restorePrefix(page){
  await page.reload({waitUntil:'domcontentloaded'});await page.getByRole('button',{name:'Play '+track.title,exact:true}).first().waitFor();
 }
 async function navGeometry(page){return page.evaluate(()=>{const nav=document.querySelector('nav[aria-label="Mobile navigation"]'),bar=document.querySelector('footer:has(button[aria-label="Open now playing"])');const r=nav.getBoundingClientRect(),p=bar?.getBoundingClientRect();return{viewport:visualViewport.offsetTop+visualViewport.height,layoutViewport:innerHeight,bottom:r.bottom,top:r.top,height:r.height,padding:getComputedStyle(nav).paddingBottom,barBottom:p?.bottom,barTop:p?.top};});}
-async function saveOfflineAudio(page){
+async function saveOfflineAudio(page,tracks){
  await page.evaluate(async({owner,tracks,encoded,sha256,mimeType})=>{
   const blob=new Blob([Uint8Array.from(atob(encoded),char=>char.charCodeAt(0))],{type:mimeType});
   const db=await new Promise((resolve,reject)=>{const request=indexedDB.open('sakura-ink-v1');request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
@@ -162,12 +163,12 @@ async function saveOfflineAudio(page){
    for(const track of tracks)tx.objectStore('entries').put({track,blob,sha256,sizeBytes:blob.size,requested:true,savedAt:Date.now()},'account:'+owner+':audio:'+track.id);
    tx.oncomplete=resolve;tx.onabort=tx.onerror=()=>reject(tx.error);
   });}finally{db.close();}
- },{owner:account.id,tracks:[track,savedTrack],encoded:wav.toString('base64'),sha256,mimeType});
+ },{owner:account.id,tracks,encoded:wav.toString('base64'),sha256,mimeType});
 }
 
 async function backgroundPlayback(page,context,mode){
- const offline=mode==='background-offline',progressive=mode==='background-progressive';
- if(offline)await saveOfflineAudio(page);
+ const offline=mode==='background-offline',gatewayLoss=mode==='background-gateway-loss',progressive=mode==='background-progressive';
+ if(offline||gatewayLoss)await saveOfflineAudio(page,offline?[track,savedTrack]:[savedTrack]);
  if(progressive)await page.evaluate(async()=>{
   await navigator.serviceWorker.register('/sw.js');await navigator.serviceWorker.ready;
   if(!navigator.serviceWorker.controller)await new Promise(resolve=>navigator.serviceWorker.addEventListener('controllerchange',resolve,{once:true}));
@@ -201,22 +202,28 @@ async function backgroundPlayback(page,context,mode){
    return window.startupEvents.some(event=>event.kind==='ended')&&audio.currentTime>.5&&audio.currentTime<15&&!audio.paused;
   })).toBe(true);
   const after=await snapshot(page);
-  if(offline){
+  if(offline||gatewayLoss){
    assert.ok(after.src.startsWith('blob:'));assert.notEqual(after.src,before.src);
    assert.equal(report.apiRequests.filter(row=>row.scenario===mode&&row.path.endsWith('/audio')).length,0);
+   if(gatewayLoss){
+    assert.equal(await page.evaluate(()=>navigator.onLine),true);
+    assert.deepEqual([...new Set(stalledRequests)],['/fixture-stalled.wav','/fixture-stalled-fallback.wav']);
+   }
    await expect(page.locator('footer').filter({has:page.getByRole('button',{name:'Open now playing',exact:true})})).toContainText(savedTrack.title);
   }else{
    assert.ok(after.src.endsWith(nextTrack.id),after.src);
    await expect(page.locator('footer').filter({has:page.getByRole('button',{name:'Open now playing',exact:true})})).toContainText(nextTrack.title);
+   await page.evaluate(()=>{window.startupAudio.currentTime=window.startupAudio.duration-.3;});
+   await expect.poll(()=>page.evaluate(id=>window.startupAudio.src.endsWith(id)&&window.startupAudio.currentTime>.5&&!window.startupAudio.paused,savedTrack.id)).toBe(true);
   }
  }
  assert.deepEqual((await snapshot(page)).alerts,[]);
  report.scenarios.push({mode,before,resumed:resumed.time,...await snapshot(page)});
- report.checks.push(offline?'Hidden media controls resume the same saved song and natural completion skips the unsaved entry offline':progressive?'Hidden media controls resume the same '+(bridged?'progressive source':'verified WebKit fallback')+' and position':'Hidden media controls resume the same stream and natural completion starts the next unsaved recording');
+ report.checks.push(gatewayLoss?'A hidden queue advances to saved audio after both media endpoints stall while the browser stays online':offline?'Hidden media controls resume the same saved song and natural completion skips the unsaved entry offline':progressive?'Hidden media controls resume the same '+(bridged?'progressive source':'verified WebKit fallback')+' and position':'Hidden media controls resume the same stream and two natural endings start consecutive unsaved recordings');
 }
 try{
- for(const mode of (process.env.SAKURA_STARTUP_SCENARIOS||'fallback-race,promise-failure,slow-progressive,restored-download,lyrics-change,mobile-nav,background-stream,background-progressive,background-offline').split(',')){
-  if(mode==='background-offline'&&browserName==='webkit'&&process.platform==='win32'){
+ for(const mode of (process.env.SAKURA_STARTUP_SCENARIOS||'fallback-race,promise-failure,slow-progressive,restored-download,lyrics-change,mobile-nav,background-stream,background-progressive,background-offline,background-gateway-loss').split(',')){
+  if(['background-offline','background-gateway-loss'].includes(mode)&&browserName==='webkit'&&process.platform==='win32'){
    report.scenarios.push({mode,skipped:'Playwright WebKit on Windows rejects native audio Blob URLs'});
    continue;
   }

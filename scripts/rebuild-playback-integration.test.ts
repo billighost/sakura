@@ -1437,3 +1437,90 @@ test("an offline stall advances to a saved song without retrying the network",as
   assert.equal(p.requests.some(path=>path.includes("recordings/resolve")),false);
  }finally{p.close();}
 });
+
+test("deep background audit: a saved file with a hung decoder advances to the next playable download",async()=>{
+ const p=await player({offline:true,bridge:false});try{
+  const [first,second,third]=[song(1),song(2),song(3)],blob=new Blob(["generated offline audio"],{type:"audio/mpeg"});
+  for(const track of [first,second,third])p.saved.set("audio:"+track.id,{track,blob,sha256:"a".repeat(64),sizeBytes:blob.size,savedAt:Date.now(),requested:true});
+  p.value.play(first,[first,second,third]);await until(()=>p.value.status==="playing"&&p.objectUrls.length>=3);
+  await p.visibility(true);
+  const a=p.media,normalPlay=a.play.bind(a);
+  a.play=()=>{a.play=normalPlay;a.paused=false;return new Promise<void>(()=>{});};
+  a.emit("ended");await until(()=>p.value.track?.id===second.id&&p.value.status==="buffering");
+  assert.equal(await p.fireTimer(12000),true);
+  await until(()=>p.value.track?.id===third.id&&p.value.status==="playing");
+  assert.equal(p.requests.some(path=>path.includes("recordings/resolve")),false);
+ }finally{p.close();}
+});
+
+test("deep background audit: a hidden gateway stall plays a saved successor even when the device reports online",async()=>{
+ const p=await player({bridge:false});try{
+  const first=song(1),next=song(2),blob=new Blob(["known complete audio"],{type:"audio/mpeg"});
+  p.saved.set("audio:"+next.id,{track:next,blob,sha256:"a".repeat(64),sizeBytes:blob.size,savedAt:Date.now(),requested:true});
+  p.value.play(first,[first,next]);await until(()=>p.value.status==="playing"&&p.objectUrls.length>0);
+  await p.visibility(true);p.media.currentTime=23.5;p.media.networkFailure();await tick();p.media.networkFailure();
+  await until(()=>p.value.track?.id===next.id&&p.value.status==="playing");
+  assert.equal(p.navigator.onLine,true);assert.ok(p.media.src.startsWith("blob:"));assert.equal(await p.fireTimer(750),false);
+ }finally{p.close();}
+});
+
+test("deep background audit: system Play retries a pending online recovery without waiting for a suspended timer",async()=>{
+ const p=await player({bridge:false,deferResolve:true});try{
+  p.value.play(song());await until(()=>p.value.status==="playing");p.media.currentTime=48.25;
+  await p.visibility(true);p.media.networkFailure();await tick();p.media.networkFailure();
+  await until(()=>p.value.status==="buffering"&&!p.media.src);
+  p.mediaActions.get("play")!();
+  await until(()=>p.resolvers.length===1);assert.equal(await p.fireTimer(750),false);
+  p.resolve();await until(()=>p.value.status==="playing");await tick();assert.equal(p.media.currentTime,48.25);
+ }finally{p.close();}
+});
+
+test("deep background audit: extra system Play during queue refill never restarts the completed song",async()=>{
+ const p=await player({bridge:false,autoplay:true,deferSmartQueue:true});try{
+  p.value.play(song(1));await until(()=>p.value.status==="playing"&&p.smartRequests.length===1);
+  await p.visibility(true);const a=p.media;a.currentTime=180;a.emit("ended");
+  await until(()=>p.value.status==="buffering");p.mediaActions.get("play")!();
+  assert.equal(a.ended,true);assert.equal(a.paused,true);
+  p.resolveSmart([],0);await until(()=>p.smartRequests.length===2);
+  p.resolveSmart([song(2)],1);
+  await until(()=>p.value.track?.id===song(2).id&&p.value.status==="playing");
+ }finally{p.close();}
+});
+
+test("deep background audit: scrubbing during a finished song's queue refill leaves a resumable selected song",async()=>{
+ const p=await player({bridge:false,autoplay:true,deferSmartQueue:true,recordListening:true,clock:true});try{
+  p.value.play(song(1));await until(()=>p.value.status==="playing"&&p.smartRequests.length===1);
+  await p.visibility(true);p.advance(1500);p.media.emit("timeupdate");p.media.currentTime=180;p.media.emit("ended");
+  await until(()=>p.value.status==="buffering");p.value.seek(62500);
+  p.resolveSmart([song(2)],0);await tick();
+  assert.equal(p.value.status,"paused");assert.equal(p.value.positionMs,62500);assert.equal(p.value.track?.id,song(1).id);
+  // The native element clears ended when the completed song is seeked back.
+  p.media.ended=false;p.mediaActions.get("play")!();
+  await until(()=>p.value.status==="playing");
+  assert.equal(p.media.currentTime,62.5);
+  p.advance(1500);p.value.pause();await tick();
+  assert.equal(new Set(p.delivered.map(item=>item.eventId)).size,2);
+ }finally{p.close();}
+});
+
+test("deep background audit: a native pause before metadata leaves the source paused and the seek intact",async()=>{
+ const p=await player({bridge:false,deferMetadata:true});try{
+  p.value.play(song());await until(()=>p.value.status==="playing");p.value.seek(35000);
+  p.media.emit("waiting");await until(()=>p.value.status==="buffering");p.media.pause();
+  await until(()=>p.value.status==="paused");assert.equal(p.value.positionMs,35000);
+  p.mediaActions.get("play")!();p.media.metadata();await until(()=>p.value.status==="playing");
+  assert.equal(p.media.currentTime,35);
+ }finally{p.close();}
+});
+
+test("deep background audit: an undecodable local copy can stream the same recording online without deleting the download",async()=>{
+ const p=await player({bridge:false,deferResolve:true});try{
+  const track=song(),blob=new Blob(["unplayable private cache bytes"],{type:"audio/mpeg"});
+  p.saved.set("audio:"+track.id,{track,blob,sha256:"a".repeat(64),sizeBytes:blob.size,savedAt:Date.now(),requested:true});
+  p.value.play(track);await until(()=>p.value.status==="playing");p.media.currentTime=26;p.media.networkFailure(3);
+  await until(()=>p.value.status==="buffering");assert.equal(await p.fireTimer(750),true);
+  await until(()=>p.resolvers.length===1);p.resolve();await until(()=>p.value.status==="playing");await tick();
+  assert.ok(!p.media.src.startsWith("blob:"));assert.equal(p.media.currentTime,26);
+  assert.equal((p.saved.get("audio:"+track.id) as {blob:Blob}).blob,blob);
+ }finally{p.close();}
+});

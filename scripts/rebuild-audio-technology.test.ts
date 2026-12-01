@@ -73,6 +73,27 @@ test("an interrupted hidden graph requests native output only during active play
   }
 });
 
+test("deep background audit: an OS-interrupted graph bypasses a pending Bluetooth output reset", () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const page = Object.assign(new EventTarget(), {visibilityState:"visible"});
+  Object.defineProperty(globalThis, "document", {value:page,configurable:true});
+  let fallback = 0;
+  const fixture = outputFixture(() => { fallback++; });
+  try {
+    fixture.context.suspendGate = new Promise(() => {});
+    fixture.change();
+    assert.equal(fixture.context.suspensions, 1);
+    fixture.context.state = "interrupted";
+    page.visibilityState = "hidden";
+    page.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(fallback, 1);
+    assert.equal(fixture.context.resumes, 0);
+  } finally {
+    fixture.dispose();
+    if(descriptor)Object.defineProperty(globalThis,"document",descriptor);else Reflect.deleteProperty(globalThis,"document");
+  }
+});
+
 test("a running output route resets once per device burst without changing media clock or source", async () => {
   const fixture = outputFixture(); let release!: () => void; fixture.context.suspendGate = new Promise(resolve => { release = resolve; });
   try {
