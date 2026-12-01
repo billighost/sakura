@@ -115,6 +115,7 @@ export function MusicProvider({children}:{children:ReactNode}){
  const resetNativeMedia=useRef<()=>void>(()=>{});
  const pendingMediaRestore=useRef<{token:number;address:string;positionMs:number}|null>(null);
  const mediaActions=useRef<Partial<Record<MediaSessionAction,MediaSessionActionHandler>>>({});
+ const dispatchSystemMediaAction=useRef<MediaSessionActionHandler>(details=>mediaActions.current[details.action]?.(details));
  const listeningSync=useRef<ListeningSync|null>(null);const restoredPosition=useRef(0);const sleepUntil=useRef<number|null>(null);const lastSnapshot=useRef(0);const logoutJob=useRef<Promise<void>|null>(null);const removeJobs=useRef(new Map<string,Promise<boolean>>());const likedRef=useRef(new Set<string>());const favoriteVersion=useRef(0);const downloadSnapshot=useRef<Record<string,DownloadEntry>>({});const requestedDownloads=useRef(new Map<string,Promise<void>>());const downloadManager=useRef<{accountId:string;manager:DurableDownloadManager;hydrated:Promise<void>}|null>(null);const sourceFlights=useRef(new SharedFlight<Resolved>());const indexFlights=useRef(new SharedFlight<MusicTrack>());
  const playbackChoiceVersion=useRef(0);const pendingQueueAdvance=useRef<number|null>(null);const nativeSound=useRef({muted:false,volume:.8});
  const runtime=useRef({account,track,status,queue,currentEntryId,shuffle,repeat,settings,volume});const audible=useRef({eventId:"",sequence:0,ms:0,totalMs:0,terminal:false,last:0,media:0,context:"direct",contextId:null as string|null});const nextRef=useRef<()=>void>(()=>{});const activeSource=useRef<ActivePlaybackSource|null>(null);const playbackWatchdog=useRef<{arm:()=>void;clear:()=>void}>({arm:()=>{},clear:()=>{}});const playbackRecovery=useRef<PlaybackRecovery|null>(null);const playbackFallback=useRef<()=>boolean>(()=>false);
@@ -527,7 +528,11 @@ export function MusicProvider({children}:{children:ReactNode}){
   };
   playbackWatchdog.current={arm:armWatchdog,clear:clearWatchdog};playbackFallback.current=switchToFallback;
   const time=()=>{if(!a.src||!activeSource.current||expireSleep())return;restorePlaybackPosition(a);collectAudible();const source=activeSource.current;if(source&&!a.seeking&&runtime.current.status==="playing"&&a.currentTime*1000-source.recoveryPositionMs>=5000){source.recoveryAttempt=0;automaticFailures.current=0;}if(runtime.current.status==="playing"&&Date.now()-lastSnapshot.current>5000)saveListening(false);progressStore.update({positionMs:playbackPosition(),...(Number.isFinite(a.duration)?{durationMs:a.duration*1000}:{})});armWatchdog();};
-  const playing=()=>{if(!a.src||!activeSource.current||a.paused||expireSleep())return;finishClientJourney("playback");restorePlaybackPosition(a);void audioEngine.current?.resume().catch(()=>{});runtime.current.status="playing";setStatus("playing");setSystemPlaybackState("playing");audible.current.last=performance.now();audible.current.media=a.currentTime;armWatchdog();continuationRef.current();};
+  const playing=()=>{if(!a.src||!activeSource.current||a.paused||expireSleep())return;finishClientJourney("playback");restorePlaybackPosition(a);void audioEngine.current?.resume().catch(()=>{});runtime.current.status="playing";setStatus("playing");setSystemPlaybackState("playing");
+   // WebKit may have had no native command listener at mount. Publish again
+   // once this element owns playback, including after a source or element change.
+   setSystemMediaActions(dispatchSystemMediaAction.current);
+   audible.current.last=performance.now();audible.current.media=a.currentTime;armWatchdog();continuationRef.current();};
   const paused=()=>{if(!activeSource.current||!a.paused||a.ended||playbackRecovery.current)return;clearWatchdog();collectAudible({paused:false});flushListen();if(!["resolving","error","idle"].includes(runtime.current.status)){
    // Native controls and device interruptions can pause outside pause(). Their
    // choice must also win over an unfinished source or automatic queue lookup.
@@ -697,12 +702,15 @@ export function MusicProvider({children}:{children:ReactNode}){
     }
     releaseQueueAudio(prepared);preparedQueueAudio.current.delete(entry.entryId);
    }
-   // Direct native streaming can start in the ended event when the page is
+   // Direct native streaming can start in the media event when the page is
    // hidden. The audio pipeline does not have to wake the tab for every range.
    const planned=nextStream.current;
    const ready=readyPlaybackFor(entry.track);
    const warmed=planned?.accountId===owner&&planned.entryId===entry.entryId?planned.source:undefined;
-   const stream=warmed&&Date.now()-warmed.resolvedAt<4*60_000?warmed:ready?{...ready,track:entry.track}:undefined;
+   const cached=ready?undefined:readySources.current.get(effectiveId(entry.track));
+   const now=Date.now();
+   const resolved=[warmed,cached].find(source=>source&&now-source.resolvedAt<4*60_000);
+   const stream=resolved??(ready?{...ready,track:entry.track}:undefined);
    const backgroundOnline=()=>document.visibilityState==="hidden"&&navigator.onLine!==false&&!entry.localOnly;
    if(!refreshSource&&stream&&backgroundOnline()&&!hasCompleteAudio(entry)){
     await startSource(stream.track,stream.url,stream.fallbackUrl);return;
@@ -917,7 +925,15 @@ export function MusicProvider({children}:{children:ReactNode}){
  function prepareAutomatic(id:string){const managed=downloadManager.current;if(managed&&downloadSnapshot.current[id]?.requested===false)void managed.manager.prepare(id).catch(()=>{});}
  function stopPlaybackTransport(){cancelPlaybackRecovery();const a=audio.current,position=playbackPosition()||0;flushListen();restoredPosition.current=position;setPosition(position);if(runtime.current.track)prepareAutomatic(effectiveId(runtime.current.track));playbackWatchdog.current.clear();activeSource.current?.release?.();activeSource.current=null;a?.pause();if(a){a.removeAttribute("src");a.load();}}
  function setSystemPlaybackState(state:MediaSessionPlaybackState){
-  if(navigator.mediaSession)navigator.mediaSession.playbackState=state;
+  const session=navigator.mediaSession;
+  if(session&&session.playbackState!==state)session.playbackState=state;
+ }
+ function setSystemMediaActions(handler:MediaSessionActionHandler|null){
+  const session=navigator.mediaSession;
+  if(!session)return;
+  for(const action of Object.keys(mediaActions.current) as MediaSessionAction[]){
+   try{session.setActionHandler(action,handler);}catch{/* Some browsers expose only a subset of actions. */}
+  }
  }
  function cancelPendingHandoff(){
   const planned=nextStream.current;
@@ -1049,7 +1065,36 @@ export function MusicProvider({children}:{children:ReactNode}){
   })().catch(()=>{if(valid())pause(false);}).finally(()=>{if(pendingQueueAdvance.current===choice)pendingQueueAdvance.current=null;});
  }
  nextRef.current=next;
- function previous(){playbackChoiceVersion.current++;const a=audio.current;const r=runtime.current;const i=r.queue.findIndex(e=>e.entryId===r.currentEntryId);if(i>0)void startEntry(r.queue[i-1]);else if(a)seek(0);}
+ function previous(){
+  const r=runtime.current,owner=r.account?.id,selected=r.currentEntryId;
+  if(!owner||!r.track||expireSleep())return;
+  const previousIndex=()=>runtime.current.queue.findIndex(entry=>entry.entryId===selected)-1;
+  const entry=r.queue[previousIndex()];
+  if(!entry){seek(0);return;}
+  const advancing=pendingQueueAdvance.current===playbackChoiceVersion.current&&r.status==="buffering";
+  const choice=++playbackChoiceVersion.current,epoch=accountGeneration.current;
+  if(navigator.onLine!==false||availableOnDevice(entry)){void startEntry(entry);return;}
+  const current=()=>choice===playbackChoiceVersion.current&&epoch===accountGeneration.current&&selected===runtime.current.currentEntryId&&!expireSleep();
+  const restart=()=>{if(advancing&&runtime.current.status==="buffering")pause(false);seek(0);};
+  void(async()=>{
+   const saved=new Map((await savedAudioMetadata(owner).catch(()=>[])).map(item=>[item.track.id,item]));
+   if(!current())return;
+   const earlier=runtime.current.queue.slice(0,previousIndex()+1).reverse();
+   const target=earlier.find(entry=>{
+    const local=saved.get(effectiveId(entry.track));
+    return navigator.onLine!==false||availableOnDevice(entry)||local&&(!entry.localOnly||local.requested!==false);
+   });
+   if(target){void startEntry(target);return;}
+   const nearest=earlier[0];
+   if(!nearest||nearest.localOnly){restart();return;}
+   const managed=managerFor(owner);
+   await managed.hydrated;
+   const partial=await managed.manager.getPartial(effectiveId(nearest.track));
+   if(!current())return;
+   if((partial||navigator.onLine!==false)&&runtime.current.queue[previousIndex()]?.entryId===nearest.entryId)void startEntry(nearest);
+   else restart();
+  })().catch(()=>{if(current())restart();});
+ }
  function seek(ms:number){if(pendingQueueAdvance.current===playbackChoiceVersion.current&&runtime.current.status==="buffering")pause(false);pendingHandoff.current?.abort();playbackChoiceVersion.current++;const a=audio.current;const bounded=boundedSeekPosition(ms,runtime.current.track?.durationMs||0,a?.src&&activeSource.current?a.duration*1000:0);restoredPosition.current=bounded;if(activeSource.current)activeSource.current.recoveryPositionMs=bounded;if(pendingMediaRestore.current?.token===generation.current)pendingMediaRestore.current.positionMs=bounded;setPosition(bounded);if(a?.src&&activeSource.current&&Number.isFinite(a.duration)){collectAudible();a.currentTime=Math.min(bounded/1000,a.duration);audible.current.last=performance.now();audible.current.media=a.currentTime;}saveListening();}
  function setVolume(v:number){if(!Number.isFinite(v))return;collectAudible();const bounded=Math.max(0,Math.min(1,v));runtime.current.volume=bounded;setVolumeState(bounded);if(audioEngine.current){audioEngine.current.setVolume(bounded);if(audioEngine.current.requiresVolumeGraph)void applyAudioTechnology(audioTechnology(runtime.current.settings.audioTechnology)).catch(error=>notify(error instanceof Error?error.message:"Volume could not be changed. Tap play to try again."));}else if(audio.current)audio.current.volume=bounded;void updateSettings({volume:bounded}).catch(e=>reportError(e,"save"));}
  function setShuffle(value:boolean){runtime.current.shuffle=value;setShuffleState(value);void updateSettings({shuffle:value}).catch(e=>reportError(e,"save"));}
@@ -1197,11 +1242,8 @@ export function MusicProvider({children}:{children:ReactNode}){
  useEffect(()=>{
   const session=navigator.mediaSession;
   if(!session)return;
-  const actions=Object.keys(mediaActions.current) as MediaSessionAction[];
-  for(const action of actions){
-   try{session.setActionHandler(action,details=>mediaActions.current[action]?.(details));}catch{/* Some browsers expose only a subset of actions. */}
-  }
-  return()=>{for(const action of actions){try{session.setActionHandler(action,null);}catch{/* Unsupported action. */}}session.metadata=null;session.playbackState="none";};
+  setSystemMediaActions(dispatchSystemMediaAction.current);
+  return()=>{setSystemMediaActions(null);session.metadata=null;setSystemPlaybackState("none");};
  },[]);
  useEffect(()=>{
   const session=navigator.mediaSession;
@@ -1209,7 +1251,9 @@ export function MusicProvider({children}:{children:ReactNode}){
   if(typeof MediaMetadata!=="undefined")session.metadata=track?new MediaMetadata({title:track.title,artist:track.artists.join(", "),album:track.albumTitle||"",artwork:track.coverUrl?[{src:track.coverUrl,sizes:"512x512",type:"image/jpeg"}]:[]}):null;
  },[track]);
  useEffect(()=>{
-  setSystemPlaybackState(status==="playing"?"playing":status==="paused"?"paused":"none");
+  // Keep the last transport state through buffering and queue handoffs.
+  if(status==="idle"||status==="error")setSystemPlaybackState("none");
+  else if(status==="playing"||status==="paused")setSystemPlaybackState(status);
  },[status]);
  const value:MusicState={account,booting,offline,settings,artistChoiceVersion,updateSettings,track,status,error,get positionMs(){return progressStore.getSnapshot().positionMs;},get durationMs(){return progressStore.getSnapshot().durationMs;},playbackProgress:progressStore,queue,currentEntryId,preparingTrack,getPlaybackChoiceVersion:()=>playbackChoiceVersion.current,getPlaybackPosition:playbackPosition,play,playQueueEntry,togglePlay,pause:()=>pause(),next,previous,seek,addQueue,removeQueue,moveQueue,reorderQueue,clearQueue,smartQueue,smartQueueBusy,parkedPicks,restoreParkedPicks,shuffle,setShuffle,repeat,setRepeat,volume,setVolume,liked,toggleLike,downloads,requestDownload,cancelDownload,pauseDownload,resumeDownload,removeDownload,effectiveId,ensureRecording,preparePlaybackAudio,modal,shareTrack,openModal:(modal,subject)=>{setShareTrack(subject||null);setModal(modal);},closeModal:()=>setModal(null),notify,toast,notice,reportError,dismissNotice:()=>setNotice(null),retryConnection:()=>setConnectionVersion(v=>v+1),logout,sleepMinutes,setSleepTimer};
  liveActions.current=value;

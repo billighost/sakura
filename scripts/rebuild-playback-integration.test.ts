@@ -69,8 +69,13 @@ async function player(options:{verifiedAccountId?:string;rememberedAccountId?:st
  const accountEntries=new Map([[accountId,entries]]),accountStorage=new Map([[accountId,saved]]);
  let providerCalls=0;
  let media:FixtureAudio|undefined,revocations=0,closed=false,renderQueued=false,stateSlot=0,refSlot=0,effectSlot=0,profileId=options.verifiedAccountId||accountId,loggedOut=false,value:MusicState;
- const mediaActions=new Map<string,()=>void>();
- const navigator={onLine:!options.offline,connection:options.connection,mediaSession:{metadata:null,playbackState:"none",setActionHandler(name:string,action:(()=>void)|null){if(name===options.unsupportedMediaAction)throw new Error("Unsupported action");if(action)mediaActions.set(name,action);else mediaActions.delete(name);}}};
+ const mediaActions=new Map<MediaSessionAction,MediaSessionActionHandler>();
+ const publishedActions=new Map<string,Set<MediaSessionAction>>();
+ const navigator={onLine:!options.offline,connection:options.connection,mediaSession:{metadata:null,playbackState:"none",publishedActions,setActionHandler(name:MediaSessionAction,handler:MediaSessionActionHandler|null){
+  if(name===options.unsupportedMediaAction)throw new Error("Unsupported action");
+  if(handler)mediaActions.set(name,handler);else mediaActions.delete(name);
+  if(handler&&media?.src&&!media.paused){const actions=publishedActions.get(media.src)??new Set();actions.add(name);publishedActions.set(media.src,actions);}
+ }}};
  const location={origin:"https://sakura.example",href:"https://sakura.example/library",pathname:"/library"};
  const noop=()=>{},asyncNoop=async()=>{},exports:Record<string,unknown>={};
  const events=(handlers:Map<string,Set<()=>void>>)=>({addEventListener(name:string,listener:()=>void){const group=handlers.get(name)||new Set();group.add(listener);handlers.set(name,group);},removeEventListener(name:string,listener:()=>void){handlers.get(name)?.delete(listener);}});
@@ -1122,8 +1127,8 @@ test("choosing None while an older audio technology save is pending keeps dry pl
 test("repeated headset or OS Play commands keep an already playing recording and resume a paused one",async()=>{
  const p=await player({bridge:false});try{
   p.value.play(song());await until(()=>p.value.status==="playing");p.media.currentTime=42.5;
-  p.mediaActions.get("play")!();p.mediaActions.get("play")!();await tick();assert.equal(p.value.status,"playing");assert.equal(p.media.currentTime,42.5);
-  p.mediaActions.get("pause")!();await tick();assert.equal(p.value.status,"paused");p.mediaActions.get("play")!();await until(()=>p.value.status==="playing");assert.equal(p.media.currentTime,42.5);
+  p.mediaActions.get("play")!({action:"play"});p.mediaActions.get("play")!({action:"play"});await tick();assert.equal(p.value.status,"playing");assert.equal(p.media.currentTime,42.5);
+  p.mediaActions.get("pause")!({action:"pause"});await tick();assert.equal(p.value.status,"paused");p.mediaActions.get("play")!({action:"play"});await until(()=>p.value.status==="playing");assert.equal(p.media.currentTime,42.5);
  }finally{p.close();}
 });
 
@@ -1457,15 +1462,39 @@ test("system pause and play reuse the progressive source while hidden, including
   assert.ok(p.mediaActions.has("previoustrack"),"One unavailable OS action must not prevent registration of the next");
   const native=p.media,address=native.src,loads=native.loads.length,revocations=p.revocations;
   await p.visibility(true);native.currentTime=52;
-  pause();await until(()=>p.value.status==="paused");
+  pause({action:"pause"});await until(()=>p.value.status==="paused");
   assert.equal(p.navigator.mediaSession.playbackState,"paused");
-  play();await until(()=>p.value.status==="playing");
+  play({action:"play"});await until(()=>p.value.status==="playing");
   assert.equal(p.navigator.mediaSession.playbackState,"playing");
   assert.equal(native.currentTime,52);assert.equal(native.src,address);assert.equal(native.loads.length,loads);
   assert.equal(p.revocations,revocations);assert.equal(p.registrations.length,1);
   assert.equal(p.mediaActions.get("play"),play);
   await p.registrations[0].ensure(524288,new AbortController().signal);
   assert.equal(p.ensured.at(-1)?.offset,524288);
+ }finally{p.close();}
+});
+
+test("active native playback publishes track controls and switches songs from the hidden media session",async()=>{
+ const p=await player({bridge:false,deferResolve:true,remoteSettings:{audioQuality:"data-saver"}});try{
+  const first={...song(1),readyPlayback:undefined},second=song(2);
+  p.value.play(first,[first,second]);await until(()=>p.resolvers.length===1);
+  p.resolve(0,song(1));await until(()=>p.value.status==="playing");
+  const a=p.media,firstSource=a.src,session=p.navigator.mediaSession;
+  const actions=["nexttrack","pause","play","previoustrack","seekto"];
+  assert.deepEqual([...session.publishedActions.get(firstSource)??[]].sort(),actions);
+  await p.visibility(true);
+  p.mediaActions.get("seekto")!({action:"seekto",seekTime:35});assert.equal(a.currentTime,35);
+  p.mediaActions.get("previoustrack")!({action:"previoustrack"});assert.equal(a.currentTime,0);
+  a.emit("waiting");await until(()=>p.value.status==="buffering");assert.equal(session.playbackState,"playing");
+  p.mediaActions.get("nexttrack")!({action:"nexttrack"});
+  assert.equal(a.src,second.readyPlayback!.url);assert.equal(a.paused,false);
+  await until(()=>p.value.track?.id===second.id&&p.value.status==="playing");
+  assert.deepEqual([...session.publishedActions.get(a.src)??[]].sort(),actions);
+  p.mediaActions.get("previoustrack")!({action:"previoustrack"});
+  assert.equal(a.src,firstSource,"Previous reuses the verified stream in the media callback");
+  assert.equal(a.paused,false);assert.equal(a.currentTime,0);
+  await until(()=>p.value.track?.id===first.id&&p.value.status==="playing");
+  assert.equal(p.media,a);assert.equal(p.resolvers.length,1);
  }finally{p.close();}
 });
 
@@ -1498,6 +1527,14 @@ test("offline continuation passes an unavailable manual pick and plays a fully c
   assert.equal(p.value.queue.find(entry=>entry.entryId===manual?.entryId)?.priority,"manual");
   assert.ok(p.media.src.startsWith("blob:"));
   assert.equal(p.requests.some(path=>path.includes("recordings/resolve")),false);
+  p.mediaActions.get("previoustrack")!({action:"previoustrack"});
+  await until(()=>p.value.track?.id===song(1).id&&p.value.status==="playing");
+  assert.ok(p.media.src.startsWith("blob:"));
+  assert.equal(p.value.queue.find(entry=>entry.entryId===manual?.entryId)?.priority,"manual");
+  p.mediaActions.get("nexttrack")!({action:"nexttrack"});
+  await until(()=>p.value.track?.id===song(3).id&&p.value.status==="playing");
+  assert.ok(p.media.src.startsWith("blob:"));
+  assert.equal(p.requests.some(path=>path.includes("recordings/resolve")),false);
  }finally{p.close();}
 });
 
@@ -1508,7 +1545,7 @@ test("a blocked background play keeps its loaded occurrence available for the ne
   audio.play=async()=>{audio.play=nativePlay;throw new DOMException("Media activation required","NotAllowedError");};
   audio.emit("ended");await until(()=>p.value.track?.id===next.id&&p.value.status==="paused");
   const address=audio.src,loads=audio.loads.length;
-  p.mediaActions.get("play")!();await until(()=>p.value.status==="playing");
+  p.mediaActions.get("play")!({action:"play"});await until(()=>p.value.status==="playing");
   assert.equal(audio.src,address);assert.equal(audio.loads.length,loads);
  }finally{p.close();}
 });
@@ -1557,7 +1594,7 @@ test("deep background audit: system Play retries a pending online recovery witho
   p.value.play(song());await until(()=>p.value.status==="playing");p.media.currentTime=48.25;
   await p.visibility(true);p.media.networkFailure();await tick();p.media.networkFailure();
   await until(()=>p.value.status==="buffering"&&!p.media.src);
-  p.mediaActions.get("play")!();
+  p.mediaActions.get("play")!({action:"play"});
   await until(()=>p.resolvers.length===1);assert.equal(await p.fireTimer(750),false);
   p.resolve();await until(()=>p.value.status==="playing");await tick();assert.equal(p.media.currentTime,48.25);
  }finally{p.close();}
@@ -1567,7 +1604,7 @@ test("deep background audit: extra system Play during queue refill never restart
  const p=await player({bridge:false,autoplay:true,deferSmartQueue:true});try{
   p.value.play(song(1));await until(()=>p.value.status==="playing"&&p.smartRequests.length===1);
   await p.visibility(true);const a=p.media;a.currentTime=180;a.emit("ended");
-  await until(()=>p.value.status==="buffering");p.mediaActions.get("play")!();
+  await until(()=>p.value.status==="buffering");p.mediaActions.get("play")!({action:"play"});
   assert.equal(a.ended,true);assert.equal(a.paused,true);
   p.resolveSmart([],0);await until(()=>p.smartRequests.length===2);
   p.resolveSmart([song(2)],1);
@@ -1575,17 +1612,20 @@ test("deep background audit: extra system Play during queue refill never restart
  }finally{p.close();}
 });
 
-test("deep background audit: scrubbing during a finished song's queue refill leaves a resumable selected song",async()=>{
+for(const action of ["scrub","previous"] as const)test(`deep background audit: ${action} during a finished song's queue refill leaves a resumable selected song`,async()=>{
  const p=await player({bridge:false,autoplay:true,deferSmartQueue:true,recordListening:true,clock:true});try{
   p.value.play(song(1));await until(()=>p.value.status==="playing"&&p.smartRequests.length===1);
   await p.visibility(true);p.advance(1500);p.media.emit("timeupdate");p.media.currentTime=180;p.media.emit("ended");
-  await until(()=>p.value.status==="buffering");p.value.seek(62500);
+  await until(()=>p.value.status==="buffering");
+  const position=action==="scrub"?62500:0;
+  if(action==="scrub")p.value.seek(position);
+  else p.mediaActions.get("previoustrack")!({action:"previoustrack"});
   p.resolveSmart([song(2)],0);await tick();
-  assert.equal(p.value.status,"paused");assert.equal(p.value.positionMs,62500);assert.equal(p.value.track?.id,song(1).id);
+  assert.equal(p.value.status,"paused");assert.equal(p.value.positionMs,position);assert.equal(p.value.track?.id,song(1).id);
   // The native element clears ended when the completed song is seeked back.
-  p.media.ended=false;p.mediaActions.get("play")!();
+  p.media.ended=false;p.mediaActions.get("play")!({action:"play"});
   await until(()=>p.value.status==="playing");
-  assert.equal(p.media.currentTime,62.5);
+  assert.equal(p.media.currentTime,position/1000);
   p.advance(1500);p.value.pause();await tick();
   assert.equal(new Set(p.delivered.map(item=>item.eventId)).size,2);
  }finally{p.close();}
@@ -1596,7 +1636,7 @@ test("deep background audit: a native pause before metadata leaves the source pa
   p.value.play(song());await until(()=>p.value.status==="playing");p.value.seek(35000);
   p.media.emit("waiting");await until(()=>p.value.status==="buffering");p.media.pause();
   await until(()=>p.value.status==="paused");assert.equal(p.value.positionMs,35000);
-  p.mediaActions.get("play")!();p.media.metadata();await until(()=>p.value.status==="playing");
+  p.mediaActions.get("play")!({action:"play"});p.media.metadata();await until(()=>p.value.status==="playing");
   assert.equal(p.media.currentTime,35);
  }finally{p.close();}
 });

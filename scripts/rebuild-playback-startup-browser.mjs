@@ -169,6 +169,8 @@ async function saveOfflineAudio(page,tracks){
 async function backgroundPlayback(page,context,mode){
  const offline=mode==='background-offline',gatewayLoss=mode==='background-gateway-loss',progressive=mode==='background-progressive';
  if(offline||gatewayLoss)await saveOfflineAudio(page,offline?[track,savedTrack]:[savedTrack]);
+ // Open a fresh document so its account cache hydrates from the seeded files.
+ if(offline)await page.reload({waitUntil:'domcontentloaded'});
  if(progressive)await page.evaluate(async()=>{
   await navigator.serviceWorker.register('/sw.js');await navigator.serviceWorker.ready;
   if(!navigator.serviceWorker.controller)await new Promise(resolve=>navigator.serviceWorker.addEventListener('controllerchange',resolve,{once:true}));
@@ -210,11 +212,36 @@ async function backgroundPlayback(page,context,mode){
     assert.deepEqual([...new Set(stalledRequests)],['/fixture-stalled.wav','/fixture-stalled-fallback.wav']);
    }
    await expect(page.locator('footer').filter({has:page.getByRole('button',{name:'Open now playing',exact:true})})).toContainText(savedTrack.title);
+   if(offline){
+    let source=after.src;
+    for(const [action,destination] of [['previoustrack',track],['nexttrack',savedTrack]]){
+     await page.evaluate(action=>window.fixtureMediaActions[action]({action}),action);
+     await expect.poll(()=>page.evaluate(source=>{
+      const audio=window.startupAudio;
+      return audio.src!==source&&audio.src.startsWith('blob:')&&audio.currentTime>.25&&!audio.paused;
+     },source)).toBe(true);
+     await expect(page.locator('footer').filter({has:page.getByRole('button',{name:'Open now playing',exact:true})})).toContainText(destination.title);
+     source=(await snapshot(page)).src;
+    }
+    report.checks.push('Hidden Previous and Next switch between downloaded songs while offline');
+   }
   }else{
    assert.ok(after.src.endsWith(nextTrack.id),after.src);
    await expect(page.locator('footer').filter({has:page.getByRole('button',{name:'Open now playing',exact:true})})).toContainText(nextTrack.title);
    await page.evaluate(()=>{window.startupAudio.currentTime=window.startupAudio.duration-.3;});
    await expect.poll(()=>page.evaluate(id=>window.startupAudio.src.endsWith(id)&&window.startupAudio.currentTime>.5&&!window.startupAudio.paused,savedTrack.id)).toBe(true);
+   const controls=await page.evaluate(()=>Object.keys(window.fixtureMediaActions).filter(action=>window.fixtureMediaActions[action]).sort());
+   assert.deepEqual(controls,['nexttrack','pause','play','previoustrack','seekto']);
+   for(const [action,destination] of [['previoustrack',nextTrack],['nexttrack',savedTrack]]){
+    await page.evaluate(action=>window.fixtureMediaActions[action]({action}),action);
+    await expect.poll(()=>page.evaluate(id=>{
+     const audio=window.startupAudio;
+     return audio.src.endsWith(id)&&audio.currentTime>.25&&!audio.paused&&navigator.mediaSession.playbackState==='playing';
+    },destination.id)).toBe(true);
+    await expect(page.locator('footer').filter({has:page.getByRole('button',{name:'Open now playing',exact:true})})).toContainText(destination.title);
+    if(resumed.nativeMediaSession)await expect.poll(()=>page.evaluate(()=>navigator.mediaSession.metadata?.title)).toBe(destination.title);
+   }
+   report.checks.push('Hidden Previous and Next select different songs, update Now Playing, and keep native audio advancing');
   }
  }
  assert.deepEqual((await snapshot(page)).alerts,[]);
