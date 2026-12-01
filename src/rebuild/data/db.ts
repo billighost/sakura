@@ -42,9 +42,14 @@ export function getRebuildPool(): Pool {
   if (runtime.sakuraV2ProductPool) return measuredQueryable(runtime.sakuraV2ProductPool);
   const connectionString = process.env.SAKURA_REBUILD_DATABASE_URL?.trim() || process.env.DATABASE_URL?.trim();
   if (!connectionString) throw new Error("Database configuration is missing");
-  const protocol = new URL(connectionString).protocol;
+  const databaseUrl = new URL(connectionString);
+  const { protocol } = databaseUrl;
   if (protocol !== "postgres:" && protocol !== "postgresql:") throw new Error("Invalid database configuration");
-  const pool = new Pool({ connectionString, max: 5, idleTimeoutMillis: 30000,keepAlive:true,keepAliveInitialDelayMillis:10000,
+  const ca = process.env.DATABASE_SSL_CA?.trim();
+  if (ca && ["ssl", "sslmode", "sslcert", "sslkey", "sslrootcert", "sslnegotiation"].some(key => databaseUrl.searchParams.has(key))) {
+    throw new Error("Set database TLS options in either DATABASE_SSL_CA or the connection URL");
+  }
+  const pool = new Pool({ connectionString, ...(ca ? { ssl: { ca, rejectUnauthorized: true } } : {}), max: 5, idleTimeoutMillis: 30000,keepAlive:true,keepAliveInitialDelayMillis:10000,
     connectionTimeoutMillis: 8000, statement_timeout: 15000, query_timeout: 20000 });
   pool.on("error", () => console.error("[Sakura v2] Database connection failed"));
   runtime.sakuraV2ProductPool = pool;
